@@ -1,6 +1,7 @@
 import { listApplications, searchJobs } from "./db.js";
 import { companyKeys, fold, sameCompany } from "./prior.js";
 import { loadProfile, loadResume } from "./profile.js";
+import { targetLocations } from "./regions.js";
 import { postingAge } from "./age.js";
 import type { ApplicationStatus, Job, MatchResult, Profile, Resume } from "./types.js";
 
@@ -108,7 +109,7 @@ function buildCtx(profile?: Profile, resume?: Resume): Ctx {
   const starts = (resume?.experience ?? []).map(e => Number(/\b(?:19|20)\d{2}\b/.exec(e.start ?? "")?.[0])).filter(n => n > 0);
   const userYears = starts.length ? Math.max(0, new Date().getFullYear() - Math.min(...starts)) : undefined;
 
-  let locations = list(t.locations).map(l => l.toLowerCase());
+  let locations = targetLocations(profile).map(l => l.toLowerCase());
   if (!locations.length && profile?.location) locations = [profile.location.split(",")[0].trim().toLowerCase()];
   return {
     titles, titleSrc, titlesInferred: inferred, keywords, bulletTerms, locations,

@@ -116,6 +116,12 @@ test("saveProfile turns plain-string target lists into arrays", () => {
   assert.deepEqual(p.targets?.seniority, ["senior"]);
 });
 
+test("saveProfile normalizes a target regions list like the other lists", () => {
+  const p = profile.saveProfile({ targets: { regions: "europe, asean" as any } });
+  assert.deepEqual(p.targets?.regions, ["europe", "asean"]);
+  assert.deepEqual(profile.loadProfile()!.targets?.regions, ["europe", "asean"]);
+});
+
 test("saveProfile validates education and keeps it as typed entries", () => {
   const p = profile.saveProfile({ education: [{ school: " Columbia University ", degree: "Bachelor's Degree", discipline: "Information Science", endYear: "2023" as unknown as number }] });
   assert.deepEqual(p.education, [{ school: "Columbia University", degree: "Bachelor's Degree", discipline: "Information Science", endYear: 2023 }]);

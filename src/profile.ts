@@ -16,7 +16,7 @@ export function loadProfile(): Profile | undefined {
   return readJson<Profile>(paths.profile);
 }
 
-const TARGET_LISTS = ["titles", "keywords", "locations", "excludeCompanies", "allowCompanies", "excludeKeywords", "seniority"] as const;
+const TARGET_LISTS = ["titles", "keywords", "locations", "regions", "excludeCompanies", "allowCompanies", "excludeKeywords", "seniority"] as const;
 
 /** A plain string where a list is expected becomes a one-element (comma-split) array. */
 function normalizeTargets(t: Record<string, any>): Record<string, any> {

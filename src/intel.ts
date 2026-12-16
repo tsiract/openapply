@@ -1,6 +1,7 @@
 import { getDb, HISTORY_JOB } from "./db.js";
 import { getJobFull } from "./details.js";
 import { loadProfile } from "./profile.js";
+import { targetLocations } from "./regions.js";
 import type { Job } from "./types.js";
 
 type Row = Record<string, any>;
@@ -246,15 +247,17 @@ export async function companyBrief(jobId: string): Promise<CompanyBrief> {
 
 /** Recruiters' advice: pick 2 of 4 (role, stage, geography, industry) and stay on them. */
 function focusCheck(job: Job): string {
-  const t = loadProfile()?.targets;
+  const p = loadProfile();
+  const t = p?.targets;
   if (!t) return "No targets in the profile yet. Pick 2 of 4 parameters (role, stage, geography, industry) to focus on and save them, so the list stays targeted.";
   const hay = `${job.title} ${job.description}`.toLowerCase();
   const hits: string[] = [];
   const misses: string[] = [];
   const roleOk = !t.titles?.length || t.titles.some(x => job.title.toLowerCase().includes(x.toLowerCase()));
   if (t.titles?.length) (roleOk ? hits : misses).push("role");
-  if (t.locations?.length || t.remoteOk) {
-    const locOk = (t.remoteOk && job.remote) || (t.locations ?? []).some(l => job.location.toLowerCase().includes(l.toLowerCase()));
+  const places = targetLocations(p);
+  if (places.length || t.remoteOk) {
+    const locOk = (t.remoteOk && job.remote) || places.some(l => job.location.toLowerCase().includes(l.toLowerCase()));
     (locOk ? hits : misses).push("geography");
   }
   if (t.keywords?.length) (t.keywords.some(k => hay.includes(k.toLowerCase())) ? hits : misses).push("industry/keywords");

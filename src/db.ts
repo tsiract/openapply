@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { ensureHome, paths } from "./paths.js";
 import { boardCompany, companyFromBase, detectRemote, slugBase, truncateWords } from "./text.js";
 import type {
@@ -6,6 +6,13 @@ import type {
 } from "./types.js";
 
 let db: DatabaseSync | null = null;
+
+/**
+ * node:sqlite is loaded on first use, never at import: the CLI and MCP server install their own warning listener
+ * (quiet.ts) as the very first import, and a static import would make Node print the "SQLite is an experimental
+ * feature" notice while the module graph is still linking, before that listener is in place.
+ */
+export const sqlite = (): typeof import("node:sqlite") => process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
 /** board_slug of the placeholder jobs that history import creates (ats "other"). */
 const HISTORY_BOARD = "history";
@@ -103,7 +110,7 @@ END;
 export function getDb(): DatabaseSync {
   if (db) return db;
   ensureHome();
-  const d = new DatabaseSync(paths.db);
+  const d = new (sqlite().DatabaseSync)(paths.db);
   try {
     d.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
     d.exec(SCHEMA);

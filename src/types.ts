@@ -110,6 +110,8 @@ export interface Profile {
     titles?: string[];
     keywords?: string[];
     locations?: string[];
+    /** Region preset keys (see regions.ts) whose countries count as target locations, alongside `locations`. */
+    regions?: string[];
     remoteOk?: boolean;
     excludeCompanies?: string[];
     /** Companies whose other roles still show in matches after the user withdrew from one of their roles. */

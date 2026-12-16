@@ -2,6 +2,7 @@ import { ftsQuery, getDb, rowToJob } from "./db.js";
 import { fold } from "./prior.js";
 import { aboveTargetLevel, placeFit, scoreJob } from "./match.js";
 import { loadProfile, loadResume } from "./profile.js";
+import { targetLocations } from "./regions.js";
 import type { Job, Profile } from "./types.js";
 
 /**
@@ -83,7 +84,7 @@ export function focusedSearch(f: FocusFilters, profile: Profile | undefined = lo
   const capped = rows.length > CAP;
   const names = f.locationNames?.map(n => new RegExp(`(^|[^\\p{L}\\p{N}])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "iu"));
   const useTargets = !f.anywhere && !f.location && !f.remote;
-  const places = useTargets ? (profile?.targets?.locations ?? []) : [];
+  const places = useTargets ? targetLocations(profile) : [];
   const excluded = (profile?.targets?.excludeKeywords ?? []).filter(Boolean);
   const hidden = { outside: 0, interns: 0, excluded: 0, belowScore: 0, looseMatch: 0 };
   const out: FocusRow[] = [];

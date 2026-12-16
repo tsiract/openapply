@@ -108,6 +108,20 @@ test("levelOf takes the highest level in a title", () => {
   assert.ok(r("Associate Product Manager").some(x => /Seniority mismatch/.test(x)));
 });
 
+test("a target region expands to its countries: they count as target places", () => {
+  const p = { firstName: "A", lastName: "B", email: "e",
+    targets: { titles: ["Product Engineer"], regions: ["europe", "asean"], remoteOk: true } } as any;
+  const mk = (id: string, location: string, remote = false) => full(job(id, "Product Engineer", { location, remote }));
+  assert.equal(m.placeFit(mk("1", "Berlin, Germany"), p, undefined), "target");
+  assert.equal(m.placeFit(mk("2", "Singapore"), p, undefined), "target", "ASEAN country");
+  assert.equal(m.placeFit(mk("3", "Austin, TX"), p, undefined), "outside", "a country outside the chosen regions");
+  assert.equal(m.placeFit(mk("4", "Remote (EMEA)", true), p, undefined), "target", "the preset carries the region word too");
+  const berlin = m.scoreJob(mk("5", "Berlin, Germany"), p, undefined);
+  const austin = m.scoreJob(mk("6", "Austin, TX"), p, undefined);
+  assert.ok(berlin.reasons.some(r => /Location matches/.test(r)), berlin.reasons.join("; "));
+  assert.ok(berlin.score > austin.score + 30, `${berlin.score} vs ${austin.score}`);
+});
+
 test("excludeCompanies matches whole names, not substrings", () => {
   const p = { firstName: "A", lastName: "B", email: "e", targets: { titles: ["Engineer"], excludeCompanies: ["Meta"] } } as any;
   const s = (company: string) => m.scoreJob(full(job(company, "Engineer", { company })), p, undefined);

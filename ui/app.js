@@ -2302,6 +2302,13 @@ function eeoOptions(k, stored) {
   return list.map((o, i) => (hit ? o === hit : i === 0) ? { label: o, value: stored, on: true } : { label: o, value: o, on: false });
 }
 
+/** Region presets (mirror src/regions.ts): a checked region's countries count as target locations. */
+const REGION_OPTS = [
+  ["europe", "Europe"], ["north-america", "North America"], ["latin-america", "Latin America"],
+  ["asean", "Southeast Asia (ASEAN)"], ["asia", "Asia (East & South)"], ["middle-east", "Middle East"],
+  ["africa", "Africa"], ["oceania", "Oceania (ANZ)"],
+];
+
 async function viewProfile() {
   const id = ++S.renderId;
   paint(id, skeleton(4));
@@ -2352,6 +2359,11 @@ async function viewProfile() {
         <fieldset class="fs"><legend>What you're looking for</legend><p class="help">Drives match scores. Press Enter or comma to add.</p>
           <div class="fgrid">
             ${tags("targets.titles", "Titles", t.titles)}${tags("targets.keywords", "Keywords", t.keywords)}${tags("targets.locations", "Locations", t.locations)}
+            <div class="f full"><span class="lbl" id="lb-targets.regions">Regions</span>
+              <div class="checks" data-path="targets.regions" data-kind="regions" aria-labelledby="lb-targets.regions">
+                ${REGION_OPTS.map(([k, l]) => html`<label class="check"><input type="checkbox" value="${k}" ${(t.regions || []).includes(k) ? "checked" : ""}> ${l}</label>`)}
+              </div><span class="hint">Countries in a checked region count as your target locations, alongside the places above.</span>
+            </div>
             ${tags("targets.seniority", "Seniority", t.seniority)}
             ${tags("targets.allowCompanies", "Always show roles at", t.allowCompanies, "Companies whose other roles still show after you withdraw from one of their roles.")}
             ${text("targets.minSalary", "Minimum salary (USD)", t.minSalary, { type: "number", hint: "Roles that post a lower maximum are ranked down." })}
@@ -2466,6 +2478,7 @@ function collectProfile() {
     else if (kind === "num") { if (el.value !== "") set(path, Number(el.value)); }
     else if (kind === "bool") set(path, el.checked);
     else if (kind === "tags") set(path, JSON.parse(el.dataset.values || "[]"));
+    else if (kind === "regions") set(path, $$("input:checked", el).map(x => x.value));
     else if (kind === "tri") { const c = $("input:checked", el); if (c && c.value) set(path, c.value === "yes"); }
   }
   // Saved answers: only the changed ones; a removed or emptied answer goes as null, which deletes it.
