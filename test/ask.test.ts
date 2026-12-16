@@ -11,7 +11,7 @@ import "./offline.js";
 const home = mkdtempSync(join(tmpdir(), "oa-ask-"));
 process.env.OPENAPPLY_HOME = home;
 const db = await import("../src/db.js");
-const { ask, askConfig, askContext, askStatus, validateMessages, ASK_TOOLS } = await import("../src/ask.js");
+const { ask, askConfig, askContext, askStatus, validateMessages, run, terseMode, ASK_TOOLS } = await import("../src/ask.js");
 const { saveProfile, saveResume } = await import("../src/profile.js");
 const { startServer } = await import("../src/server/http.js");
 
@@ -190,6 +190,44 @@ test("trae-cli: a turn.failed event is thrown", async () => {
   const script = `console.log(JSON.stringify({type:"turn.failed",error:{message:"Not logged in"}}))`;
   const deps = { hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae" }, spawn: (_c: string, _a: string[], o: object) => spawn(process.execPath, ["-e", script], o) };
   await assert.rejects(collect(ask(ID, Q, {}, deps)), /Not logged in/);
+});
+
+test("terse skill: ask.json/OPENAPPLY_TERSE pick the mode, and run() appends it to the system prompt for every provider", async () => {
+  writeFileSync(join(home, "ask.json"), "{}");
+  assert.equal(terseMode(undefined), "off");
+  assert.equal(terseMode("CAVEMAN"), "caveman");
+  assert.equal(terseMode("true"), "terse");
+  assert.equal(terseMode("nope"), "off");
+  // OPENAPPLY_TERSE when ask.json is silent; off stays off the config.
+  assert.equal(askConfig({ hasClaude: () => true, env: { OPENAPPLY_TERSE: "caveman" } }).config?.terse, "caveman");
+  assert.equal(askConfig({ hasClaude: () => true, env: { OPENAPPLY_TERSE: "off" } }).config?.terse, undefined);
+  // ask.json `terse` wins over the env.
+  writeFileSync(join(home, "ask.json"), JSON.stringify({ terse: "caveman" }));
+  try {
+    assert.equal(askConfig({ hasClaude: () => true, env: { OPENAPPLY_TERSE: "terse" } }).config?.terse, "caveman");
+    assert.equal(askStatus({ hasClaude: () => true, env: {} }).terse, "caveman");
+  } finally { writeFileSync(join(home, "ask.json"), "{}"); }
+  // run() adds the skill to the system prompt once; off leaves it exactly as it was.
+  const systemOf = async (terse?: "terse" | "caveman") => {
+    let system = "";
+    await collect(run({ config: { provider: "claude-cli", terse }, system: "BASE", context: "", messages: Q }, { stream: (r: any) => (async function* () { system = r.system; })() }));
+    return system;
+  };
+  assert.equal(await systemOf(undefined), "BASE");
+  const terse = await systemOf("terse");
+  assert.match(terse, /^BASE\n\nOutput style: terse\./);
+  assert.match(terse, /answer block/); // the user's own sent text is never compressed
+  assert.match(await systemOf("caveman"), /^BASE\n\nOutput style: caveman\./);
+  // End to end: the env reaches the provider through ask().
+  let seen = "";
+  await collect(ask(ID, Q, {}, { hasClaude: () => true, env: { OPENAPPLY_TERSE: "caveman" }, stream: (r: any) => (async function* () { seen = r.system; })() }));
+  assert.match(seen, /Output style: caveman/);
+});
+
+test("trae-cli: the terse skill opens the prompt it writes on stdin", async () => {
+  const script = `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:s.includes("Output style: caveman")?"ok":"NO"}}));});`;
+  const deps = { hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae", OPENAPPLY_TERSE: "caveman" }, spawn: (_c: string, _a: string[], o: object) => spawn(process.execPath, ["-e", script], o) };
+  assert.equal(await collect(ask(ID, Q, {}, deps)), "ok");
 });
 
 test("openai: streams chat completion deltas from any compatible endpoint", async () => {

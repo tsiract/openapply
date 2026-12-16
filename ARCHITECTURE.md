@@ -238,6 +238,11 @@ export async function* ask(jobId, messages, opts?, deps?): AsyncIterable<string>
   OpenApply MCP server (`ASK_TOOLS`): `claude-cli` allows only those via `--allowedTools` with the CLI's own tools off
   (`--tools ""`) and user settings/hooks not loaded (`--setting-sources ""`); `trae-cli` runs a `read-only` sandbox and
   names the same tools in `mcp_servers.openapply.enabled_tools`. The API providers get no tools.
+- Terse-output skill (`terse`): `OPENAPPLY_TERSE` (`terse` for tight prose, `caveman` for telegraphic) or `"terse"` in
+  ask.json appends a skill to the system prompt (`TERSE_SKILL`, resolved by `terseMode` in `askConfig`). One seam, so it
+  reaches every provider the same way — `claude-cli`'s `--system-prompt`, `trae-cli`'s prompt text, the SDK/fetch system
+  message — and trims only the model's own explanation: the fenced `answer` block and cover-letter text keep the full
+  voice. Off by default; it saves output tokens, most on the local CLI providers.
 - A reply may hold a fenced `answer` block: the dashboard shows it as a draft card. "Put in answer field" (shown when
   the question was asked from a form question's Ask button) places the text in that field unsaved; it is saved by
   the user like any other edit, through PUT `/api/jobs/:id/pack`, so the fact and voice checks run on it.

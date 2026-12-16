@@ -32,6 +32,8 @@ import { VOICE_RULE, voiceBlock, voiceCount } from "./voice.js";
  * Nothing here writes to the pipeline, a pack or the profile.
  */
 export type AskProviderName = "claude-cli" | "trae-cli" | "anthropic" | "openai";
+/** Terse-output skill appended to the Ask system prompt: off (default), "terse" (tight prose) or "caveman" (telegraphic). */
+export type TerseMode = "off" | "terse" | "caveman";
 export interface AskMessage { role: "user" | "assistant"; content: string }
 export interface AskConfig {
   provider?: AskProviderName; model?: string; apiKey?: string; baseUrl?: string;
@@ -61,6 +63,12 @@ export interface AskConfig {
   exaApiKey?: string;
   /** Days a company's research is reused before it is searched again. Default 7. */
   researchMaxAgeDays?: number;
+  /**
+   * Terse-output skill on the Ask panel, from ask.json `terse` or OPENAPPLY_TERSE: "off" (default), "terse" (tight
+   * prose, no filler) or "caveman" (telegraphic). It trims the model's own explanation and never the text the user
+   * sends (a fenced answer block, a cover-letter line). Saves output tokens, most on the local CLI providers.
+   */
+  terse?: TerseMode;
 }
 export interface AskStatus {
   available: boolean;
@@ -82,6 +90,8 @@ export interface AskStatus {
   voiceSamples?: number;
   /** Where drafts get live company research, when they do. */
   research?: ResearchSource;
+  /** The terse-output skill in force on the panel, when one is on. */
+  terse?: TerseMode;
 }
 export interface AskDeps {
   spawn?: (cmd: string, args: string[], opts: object) => ChildProcess;
@@ -128,6 +138,26 @@ export const CONNECTORS: Record<string, { reads: string; tools: string[]; prompt
   },
 };
 const connectorsOf = (config: AskConfig) => config.provider === "claude-cli" ? (config.connectors ?? []).map(c => CONNECTORS[String(c).toLowerCase()]).filter(Boolean) : [];
+
+/**
+ * The terse-output skill, a system-prompt fragment that trims the model's own prose to save output tokens. Both
+ * spare the text the user actually sends (a fenced ```answer block, a cover-letter line): that keeps the full voice.
+ */
+const TERSE_SKILL: Record<Exclude<TerseMode, "off">, string> = {
+  terse: `Output style: terse. Spend few output tokens. Answer first, then the least reasoning that supports it. No opener, no pleasantries, no restating the question, no closing summary, no filler. Short sentences, plain words. This trims your own explanation only: any text the user will send (a fenced \`\`\`answer block, a cover-letter line, a form answer) keeps their full, natural voice and is never compressed.`,
+  caveman: `Output style: caveman. Why use many token when few do trick. Answer first; then noun and verb, articles and filler and pleasantries dropped, no opener, no summary: say only what the answer needs. This shapes your own talk only. Text the user will send (a fenced \`\`\`answer block, a cover-letter line, a form answer) stays full and natural: never caveman the words the user sends.`,
+};
+
+/** Resolve ask.json `terse` or OPENAPPLY_TERSE to a mode; anything unrecognized is "off". */
+export function terseMode(value: unknown): TerseMode {
+  const v = String(value ?? "").trim().toLowerCase();
+  if (["caveman", "mega", "ultra"].includes(v)) return "caveman";
+  if (["terse", "lite", "on", "true", "1", "yes"].includes(v)) return "terse";
+  return "off";
+}
+
+/** The terse-output skill to append to the system prompt, or undefined when off. */
+export const terseSkill = (mode: TerseMode | undefined): string | undefined => mode && mode !== "off" ? TERSE_SKILL[mode] : undefined;
 
 /** ~/.openapply/about.md: what the user wants every answer to know about them. Plain text, theirs to write. */
 export function aboutUser(): string | undefined {
@@ -183,19 +213,22 @@ export function askConfig(deps: AskDeps = {}): { config?: AskRequest["config"]; 
   const provider = named ?? order.find(p => (p === "trae-cli" ? hasTrae(deps) : hasClaude(deps)))
     ?? (env.ANTHROPIC_API_KEY ? "anthropic" : env.OPENAI_API_KEY ? "openai" : undefined);
   if (!provider) return { reason: "Ask needs a model: install Claude Code (the claude command) or TraeCode CLI (traecli), or set ANTHROPIC_API_KEY or OPENAI_API_KEY, then restart the dashboard." };
+  // The terse-output skill rides along with every provider; off unless ask.json `terse` or OPENAPPLY_TERSE sets it.
+  const terse = terseMode(file.terse ?? env.OPENAPPLY_TERSE);
+  const terseOpt = terse === "off" ? {} : { terse };
   if (provider === "claude-cli") {
     if (!hasClaude(deps)) return { reason: "The claude command was not found. Install Claude Code, or set OPENAPPLY_CLAUDE_BIN to its path." };
-    return { config: { provider, model, connectors: Array.isArray(file.connectors) ? file.connectors : undefined } };
+    return { config: { provider, model, connectors: Array.isArray(file.connectors) ? file.connectors : undefined, ...terseOpt } };
   }
   if (provider === "trae-cli") {
     if (!hasTrae(deps)) return { reason: "The traecli command was not found. Install TraeCode CLI, or set OPENAPPLY_TRAE_BIN to its path." };
-    return { config: { provider, model: model ?? "auto" } };
+    return { config: { provider, model: model ?? "auto", ...terseOpt } };
   }
   const apiKey = key(provider);
   const baseUrl = file.baseUrl ?? (provider === "openai" ? env.OPENAI_BASE_URL : env.ANTHROPIC_BASE_URL);
   if (!apiKey) return { reason: `Set ${provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"} (or apiKey in ask.json) to use the ${provider} provider.` };
   if (provider === "openai" && !model) return { reason: "Set OPENAPPLY_ASK_MODEL (or model in ask.json) to the OpenAI model to use." };
-  return { config: { provider, model: model ?? (provider === "anthropic" ? ANTHROPIC_DEFAULT_MODEL : undefined), apiKey, baseUrl } };
+  return { config: { provider, model: model ?? (provider === "anthropic" ? ANTHROPIC_DEFAULT_MODEL : undefined), apiKey, baseUrl, ...terseOpt } };
 }
 
 const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
@@ -211,7 +244,7 @@ export function askStatus(deps: AskDeps = {}): AskStatus {
   const fb = fileConfig().factBank;
   const facts = fb === undefined ? 0 : Array.isArray(fb) ? fb.length : 1;
   const { source: research } = researchSource(researchSettings(fileConfig() as Record<string, unknown>, deps.env ?? process.env), provider === "claude-cli");
-  const extra = { ...(voice ? { voiceSamples: voice } : {}), ...(facts ? { factBank: facts } : {}), ...(research ? { research } : {}) };
+  const extra = { ...(voice ? { voiceSamples: voice } : {}), ...(facts ? { factBank: facts } : {}), ...(research ? { research } : {}), ...(config.terse ? { terse: config.terse } : {}) };
   if (provider === "claude-cli") {
     const reads = connectorsOf(config).map(c => c.reads);
     return { available: true, provider, model, label: "Claude Code", sendsTo: "Anthropic, through your Claude login", about, ...(reads.length ? { reads } : {}), ...extra };
@@ -750,6 +783,10 @@ export async function* askStrategy(company: string, messages: AskMessage[], opts
 
 /** One provider call (scripts/voice-eval.ts uses it to draft and judge with the user's own setup). */
 export function run(req: AskRequest, deps: AskDeps): AsyncIterable<string> {
+  // The terse-output skill rides on the system prompt, so it reaches every provider the same way (claude-cli's
+  // --system-prompt, trae-cli's prompt text, the SDK/fetch system message) and the text the user sends stays intact.
+  const skill = terseSkill(req.config.terse);
+  if (skill) req = { ...req, system: `${req.system}\n\n${skill}` };
   if (deps.stream) return deps.stream(req);
   if (req.config.provider === "claude-cli") return claudeCli(req, deps);
   if (req.config.provider === "trae-cli") return traeCli(req, deps);
