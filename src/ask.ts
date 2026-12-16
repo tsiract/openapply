@@ -11,7 +11,7 @@ import { voiceCheck } from "./truth.js";
 import { voiceFix } from "./voice-guide.js";
 import { getJobFull } from "./details.js";
 import { companyBrief } from "./intel.js";
-import { agentCli, claudeBin as resolveClaudeBin, home, pkgRoot, traeBin as resolveTraeBin } from "./paths.js";
+import { agentCli, claudeBin as resolveClaudeBin, ensureHome, home, pkgRoot, traeBin as resolveTraeBin, writeFileAtomic } from "./paths.js";
 import { loadProfile, loadResume } from "./profile.js";
 import { loadStrategy, type StrategyConfig } from "./strategy.js";
 import { loadPack } from "./tailor.js";
@@ -378,6 +378,50 @@ export function askStatus(deps: AskDeps = {}): AskStatus {
   if (provider === "trae-cli") return { available: true, provider, model, label: "TraeCode CLI", sendsTo: "Trae, through your TraeCode login", about, ...extra };
   if (provider === "anthropic") return { available: true, provider, model, label: "Claude API", sendsTo: baseUrl ? hostOf(baseUrl) : "Anthropic, billed to your API key", about, ...extra };
   return { available: true, provider, model, label: baseUrl ? hostOf(baseUrl) : "OpenAI API", sendsTo: baseUrl ? hostOf(baseUrl) : "OpenAI, billed to your API key", about, ...extra };
+}
+
+/** The Ask settings the dashboard edits, never the API key itself: the file's own values, whether a key is saved, and what is installed. */
+export interface AskConfigView {
+  provider?: AskProviderName; model?: string; baseUrl?: string; hasApiKey: boolean;
+  status: AskStatus;
+  detected: { claude: boolean; trae: boolean; anthropicKey: boolean; openaiKey: boolean };
+}
+
+/** What the dashboard's AI settings card reads: ask.json's own fields (key masked), the live status, and what is detected. */
+export function askConfigView(deps: AskDeps = {}): AskConfigView {
+  const file = fileConfig();
+  const env = deps.env ?? process.env;
+  return {
+    ...(file.provider ? { provider: file.provider } : {}),
+    ...(file.model ? { model: file.model } : {}),
+    ...(file.baseUrl ? { baseUrl: file.baseUrl } : {}),
+    hasApiKey: typeof file.apiKey === "string" && !!file.apiKey,
+    status: askStatus(deps),
+    detected: { claude: hasClaude(deps), trae: hasTrae(deps), anthropicKey: !!env.ANTHROPIC_API_KEY, openaiKey: !!env.OPENAI_API_KEY },
+  };
+}
+
+/**
+ * Merge the dashboard's AI settings into ~/.openapply/ask.json (provider, model, apiKey, baseUrl). A field left out is
+ * untouched; an empty string clears it (provider "" or "auto" falls back to detection). Written atomically.
+ */
+export function saveAskConfig(patch: { provider?: unknown; model?: unknown; apiKey?: unknown; baseUrl?: unknown }, deps: AskDeps = {}): AskConfigView {
+  const next: AskConfig = { ...fileConfig() };
+  if (patch.provider !== undefined) {
+    const p = patch.provider;
+    if (p === "" || p === null || p === "auto") delete next.provider;
+    else if (typeof p === "string" && PROVIDERS.includes(p as AskProviderName)) next.provider = p as AskProviderName;
+    else throw new Error("provider must be one of claude-cli, trae-cli, anthropic, openai");
+  }
+  for (const k of ["model", "apiKey", "baseUrl"] as const) {
+    const v = patch[k];
+    if (v === undefined) continue;
+    if (typeof v !== "string") throw new Error(`${k} must be a string`);
+    if (v.trim()) next[k] = v.trim(); else delete next[k];
+  }
+  ensureHome();
+  writeFileAtomic(join(home(), "ask.json"), JSON.stringify(next, null, 2) + "\n");
+  return askConfigView(deps);
 }
 
 export const ASK_SYSTEM = `You are the Ask panel inside OpenApply, a local job-search dashboard. The user has one job open and is asking you about it.

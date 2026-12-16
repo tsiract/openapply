@@ -41,7 +41,10 @@ test("GET /api/setup gives the dashboard get_started's own answer, plus how to c
   assert.ok(s.body.profile.missing.includes("workAuthorizedUS"));
   assert.equal(s.body.index.open, 0);
   assert.equal(s.body.hasTargets, false);
-  assert.match(s.body.agent.command, /^claude mcp add -s user openapply -- node .*dist[/\\]mcp\.js$/);
+  const claude = s.body.agent.agents.find((a: any) => a.name === "Claude Code");
+  assert.match(claude.command, /^claude mcp add -s user openapply -- node .*dist[/\\]mcp\.js$/);
+  assert.ok(s.body.agent.agents.some((a: any) => /^codex mcp add openapply -- node .*dist[/\\]mcp\.js$/.test(a.command || "")), "Codex is offered too");
+  assert.ok(s.body.agent.agents.some((a: any) => a.json && /mcp\.js/.test(a.json)), "a JSON snippet for other MCP clients");
   assert.equal(s.body.agent.connected, false);
 
   const started = await mcp(async call => JSON.parse(((await call("get_started")) as any).content[0].text));

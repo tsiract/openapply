@@ -319,6 +319,81 @@ test("Host header must be loopback (DNS rebinding)", async () => {
   assert.equal(status, 403);
 });
 
+/** An exact-Host probe (fetch/undici forbids setting the Host header). */
+const rawReq = (base: string, opts: { method?: string; path: string; host: string; headers?: Record<string, string> }) =>
+  new Promise<number>((ok, fail) => {
+    const u = new URL(base);
+    const req = request({ host: u.hostname, port: u.port, path: opts.path, method: opts.method ?? "GET", headers: { ...opts.headers, host: opts.host } },
+      res => { res.resume(); ok(res.statusCode!); });
+    req.on("error", fail); req.end();
+  });
+
+test("OPENAPPLY_ALLOWED_HOSTS lets a forwarded host (preview/LAN/proxy) through; a listed bare name matches any port", async () => {
+  const prev = process.env.OPENAPPLY_ALLOWED_HOSTS;
+  process.env.OPENAPPLY_ALLOWED_HOSTS = "preview.example, openapply.lan";
+  const fwd = await startServer(0, { uiDir });
+  try {
+    assert.equal(await rawReq(fwd.url, { path: "/api/pipeline", host: "preview.example" }), 200, "the listed host is accepted");
+    assert.equal(await rawReq(fwd.url, { path: "/api/pipeline", host: "openapply.lan:9999" }), 200, "a bare name matches any port");
+    assert.equal(await rawReq(fwd.url, { path: "/api/pipeline", host: `127.0.0.1:${fwd.port}` }), 200, "loopback still works");
+    assert.equal(await rawReq(fwd.url, { path: "/api/pipeline", host: "evil.example" }), 403, "an unlisted host is still refused");
+    // A mutating request from the allowed origin clears the CSRF guard; without the header it is refused.
+    // (Uses /api/ask/config, which writes only ask.json, so it leaves other tests' state alone.)
+    assert.equal(await rawReq(fwd.url, { method: "PUT", path: "/api/ask/config", host: "preview.example", headers: { "x-openapply": "1", "content-type": "application/json" } }), 200);
+    assert.equal(await rawReq(fwd.url, { method: "PUT", path: "/api/ask/config", host: "preview.example", headers: { "content-type": "application/json" } }), 403, "still needs X-OpenApply");
+  } finally {
+    await fwd.close();
+    if (prev === undefined) delete process.env.OPENAPPLY_ALLOWED_HOSTS; else process.env.OPENAPPLY_ALLOWED_HOSTS = prev;
+  }
+});
+
+test("OPENAPPLY_BIND=0.0.0.0 (a non-loopback bind) accepts any Host but still prints a loopback URL", async () => {
+  const prev = process.env.OPENAPPLY_BIND;
+  process.env.OPENAPPLY_BIND = "0.0.0.0";
+  const any = await startServer(0, { uiDir });
+  try {
+    assert.match(any.url, /^http:\/\/127\.0\.0\.1:\d+$/, "a wildcard bind still names loopback");
+    assert.equal(await rawReq(any.url, { path: "/api/pipeline", host: "whatever.example" }), 200, "a non-loopback bind is itself an opt-in");
+  } finally {
+    await any.close();
+    if (prev === undefined) delete process.env.OPENAPPLY_BIND; else process.env.OPENAPPLY_BIND = prev;
+  }
+});
+
+test("GET/PUT /api/ask/config read and write ~/.openapply/ask.json without ever returning the key", async () => {
+  const first = await j("/api/ask/config");
+  assert.equal(first.status, 200);
+  assert.equal(first.body.hasApiKey, false);
+  assert.equal(typeof first.body.status.available, "boolean");
+  assert.deepEqual(Object.keys(first.body.detected).sort(), ["anthropicKey", "claude", "openaiKey", "trae"]);
+
+  const put = (body: unknown, headers: Record<string, string> = H) =>
+    j("/api/ask/config", { method: "PUT", headers, body: JSON.stringify(body) });
+  assert.equal((await put({ provider: "anthropic" }, { "content-type": "application/json" })).status, 403, "mutating routes need X-OpenApply");
+
+  const saved = await put({ provider: "anthropic", apiKey: "sk-secret", model: "claude-x" });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(saved.body.provider, "anthropic");
+  assert.equal(saved.body.model, "claude-x");
+  assert.equal(saved.body.hasApiKey, true);
+  assert.equal(saved.body.apiKey, undefined, "the key is never sent back");
+  assert.equal(saved.body.status.available, true);
+  assert.equal(saved.body.status.provider, "anthropic");
+
+  const reread = await j("/api/ask/config");
+  assert.equal(reread.body.provider, "anthropic");
+  assert.equal(reread.body.hasApiKey, true);
+
+  assert.equal((await put({ provider: "bogus" })).status, 400, "an unknown provider is rejected");
+  assert.equal((await put({ model: 5 })).status, 400, "a non-string field is rejected");
+
+  const cleared = await put({ provider: "", apiKey: "", model: "" });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.equal(cleared.body.provider, undefined, "an empty provider falls back to automatic");
+  assert.equal(cleared.body.model, undefined);
+  assert.equal(cleared.body.hasApiKey, false, "an empty key removes it");
+});
+
 test("GET /api/jobs/:id marks a pack whose resume is the master resume unchanged as baseResume, so the drawer never calls it tailored", async () => {
   const { saveResume, loadResume } = await import("../src/profile.js");
   saveResume({ name: "Jane Doe", contact: { email: "jane@example.com" }, experience: [{ company: "Acme", title: "Engineer", bullets: ["Built 3 tools"] }], education: [] });

@@ -60,7 +60,7 @@ const S = {
   drawer: null,
   syncing: false,
   cache: new Map(),
-  ask: { status: null, threads: new Map() }, // GET /api/ask, and one conversation per job (kept until the page reloads)
+  ask: { status: null, config: null, threads: new Map() }, // GET /api/ask, the AI settings, and one conversation per job (kept until the page reloads)
   packSaves: new Map(), // jobId -> the pack save chain still queued or in flight
   packFailed: new Map(), // jobId -> { error, answers, coverLetter }: edits whose save failed after their drawer closed
   mf: { q: "", remote: false, days: "", applied: false },
@@ -771,16 +771,19 @@ function setupSteps(setup) {
     { required: true, done: !!setup.profile?.hasResume, t: "Add your résumé", d: "Every tailored résumé is checked against it.", href: "#/profile?resume=1", go: "Add" },
     { required: true, done: !missing, t: "Fill in your profile", d: missing ? `${plural(missing, "thing")} missing, like work authorization and the roles you want.` : "Done.", href: "#/profile", go: "Open profile" },
     { required: true, done: (setup.index?.open || 0) > 0, t: "Load open roles", d: setup.index?.open ? `${fmtN(setup.index.open)} open roles loaded.` : "Pulls open roles from public company job boards. Takes a few minutes.", sync: true },
-    { required: false, done: !!setup.agent?.connected, t: "Connect your AI agent", d: setup.agent?.connected ? "Your agent has checked in." : "Run this once in a terminal to add OpenApply to Claude Code, then ask your agent to get started.", cmd: setup.agent?.command },
+    { required: false, done: !!setup.agent?.connected, t: "Connect your AI agent", d: setup.agent?.connected ? "Your agent has checked in." : "Add OpenApply to your agent in a terminal, then ask it to get started.", cmds: setup.agent?.agents || [] },
+    { required: false, done: !!S.ask.status?.available, t: "Turn on AI (Ask & Draft)", d: S.ask.status?.available ? `Ready: ${S.ask.status.label}.` : "Optional. Powers the Ask panel and AI drafting. Pick Claude Code, TraeCode, or an API key.", href: "#/profile?ai=1", go: "Set up" },
   ];
 }
+/** One agent's connect command (or JSON snippet) with a Copy button. */
+const setupCmd = (a) => html`<div class="setup-cmd"><span class="muted">${a.name}</span><code>${a.command || a.json}</code><button type="button" class="btn sm ghost" data-action="copy" data-text="${a.command || a.json}" data-msg="Command copied. Paste it in a terminal.">Copy</button></div>`;
 function setupCard(setup) {
   const steps = setupSteps(setup);
   return html`<section class="card panel setup" aria-labelledby="setup-h"><h3 id="setup-h">Get set up</h3>
     <ol class="checklist">${steps.map((c) => html`<li class="${c.done ? "done-t" : ""}">
       <span class="box ${c.done ? "is-done" : "is-due"}" role="img" aria-label="${c.done ? "Done" : "To do"}">${c.done ? icon("tick") : ""}</span>
       <div><div class="t">${c.t}</div><div class="d">${c.d}</div>
-        ${!c.done && c.cmd && html`<div class="setup-cmd"><code>${c.cmd}</code><button type="button" class="btn sm ghost" data-action="copy" data-text="${c.cmd}" data-msg="Command copied. Paste it in a terminal.">Copy</button></div>`}</div>
+        ${!c.done && (c.cmds?.length ? c.cmds.map(setupCmd) : c.cmd ? setupCmd({ name: "", command: c.cmd }) : "")}</div>
       ${c.done ? html`<span></span>` : c.sync ? html`<button class="btn sm" data-action="sync" ${S.syncing ? "disabled" : ""}>${S.syncing ? raw('<span class="spin"></span> Syncing') : html`${icon("sync")} Sync now`}</button>`
         : c.go ? html`<a class="go" href="${c.href}">${c.go}</a>` : html`<span></span>`}
     </li>`)}</ol></section>`;
@@ -2315,6 +2318,7 @@ async function viewProfile() {
   let d;
   try { d = await get("/api/profile"); } catch (e) { return paint(id, errorState(e)); }
   S.profileData = d;
+  S.ask.config = S.demo ? null : await get("/api/ask/config").catch(() => null);
   S.profileDirty = false;
   const p = d?.profile || {};
   const t = p.targets || {};
@@ -2395,9 +2399,52 @@ async function viewProfile() {
         ${S.resumeImported && d?.resume && html`<div class="nudge" role="status"><span class="ic">i</span><div><b>Imported.</b> Check the names, dates and bullets below. If something is off, fix the file and import it again, or ask your agent to correct it.</div></div>`}
         ${d?.resume ? resumePaper(d.resume) : resumeImport()}
       </aside>
-    </div>`);
+    </div>
+    ${S.demo ? "" : askSetupCard()}`);
   S.resumeImported = false;
   if (S.route.params.resume) $("#resume-side")?.scrollIntoView({ block: "start" });
+  if (S.route.params.ai) $("#ai-setup")?.scrollIntoView({ block: "start" });
+}
+
+/**
+ * The Ask/Draft settings, so a provider can be chosen without editing ~/.openapply/ask.json by hand. The saved API
+ * key is never shown: the field is blank and only overwrites when filled. Writes through PUT /api/ask/config.
+ */
+function askSetupCard() {
+  const c = S.ask.config;
+  const st = c?.status;
+  const p = c?.provider || "";
+  const det = c?.detected || {};
+  const opt = (v, l) => html`<option value="${v}" ${p === v ? "selected" : ""}>${l}</option>`;
+  return html`<section class="card panel" id="ai-setup" aria-labelledby="ai-h"><h3 id="ai-h">AI assistant (Ask &amp; Draft)</h3>
+    <p class="muted">${st?.available ? html`Ready: ${st.label}${st.model ? ` (${st.model})` : ""}. Answers are sent to ${st.sendsTo}.` : html`Not set up yet. ${st?.reason || "Pick a provider below."}`}</p>
+    <form id="askForm" class="fgrid">
+      <div class="f"><label for="ai-provider">Provider</label>
+        <select class="input" id="ai-provider">
+          ${opt("", "Automatic (use what's installed)")}
+          ${opt("claude-cli", `Claude Code${det.claude ? " — installed" : ""}`)}
+          ${opt("trae-cli", `TraeCode CLI${det.trae ? " — installed" : ""}`)}
+          ${opt("anthropic", `Claude API${det.anthropicKey ? " — ANTHROPIC_API_KEY set" : ""}`)}
+          ${opt("openai", `OpenAI-compatible${det.openaiKey ? " — OPENAI_API_KEY set" : ""}`)}
+        </select></div>
+      <div class="f"><label for="ai-model">Model</label><input class="input" id="ai-model" value="${c?.model || ""}" placeholder="Default for the provider"></div>
+      <div class="f"><label for="ai-key">API key</label><input class="input" id="ai-key" type="password" value="" autocomplete="off" placeholder="${c?.hasApiKey ? "•••••• saved — leave blank to keep" : "Needed for the Claude/OpenAI API"}"></div>
+      <div class="f"><label for="ai-base">API base URL</label><input class="input" id="ai-base" value="${c?.baseUrl || ""}" placeholder="Optional, e.g. http://localhost:11434/v1"></div>
+      <div class="f full"><button type="submit" class="btn primary sm">Save AI settings</button>
+        ${c?.hasApiKey && html`<button type="button" class="btn sm ghost" data-action="ask-clear-key">Remove saved key</button>`}</div>
+    </form>
+    <p class="hint">Saved to ~/.openapply/ask.json. The local CLIs (Claude Code, TraeCode) need no key. The panel's skills (voice, fact bank, research) are set in the same file.</p>
+  </section>`;
+}
+async function saveAskSettings() {
+  const payload = { provider: $("#ai-provider").value, model: $("#ai-model").value.trim(), baseUrl: $("#ai-base").value.trim() };
+  const key = $("#ai-key").value.trim();
+  if (key) payload.apiKey = key;
+  try { S.ask.config = await api("PUT", "/api/ask/config", payload); }
+  catch (e) { toast(e.message, { err: true }); return; }
+  S.ask.status = S.ask.config.status;
+  toast(S.ask.status.available ? "AI settings saved." : `Saved. ${S.ask.status.reason || "Still not ready."}`);
+  viewProfile();
 }
 /** profileStatus().missing keys: the form's own label and the element to scroll to. */
 const MISSING_FIELD = {
@@ -3836,6 +3883,13 @@ document.addEventListener("click", async (e) => {
       break;
     }
     case "profile-reset": S.profileDirty = false; viewProfile(); break;
+    case "ask-clear-key":
+      try { S.ask.config = await api("PUT", "/api/ask/config", { apiKey: "" }); }
+      catch (err) { toast(err.message, { err: true }); break; }
+      S.ask.status = S.ask.config.status;
+      toast("Saved API key removed.");
+      viewProfile();
+      break;
   }
   if (e.target.closest("[data-tab]")) { /* handled below */ }
 });
@@ -3958,6 +4012,7 @@ document.addEventListener("focusout", (e) => {
 });
 document.addEventListener("submit", (e) => {
   if (e.target.id === "profileForm") { e.preventDefault(); saveProfile(); }
+  if (e.target.id === "askForm") { e.preventDefault(); saveAskSettings(); }
   if (e.target.id === "warmForm") { e.preventDefault(); logWarmIntro(e.target); }
   if (e.target.id === "resumeImport") { e.preventDefault(); importResume(e.target); }
   if (e.target.id === "searchForm") { e.preventDefault(); const q = $("#sq").value.trim(); S.sf.q = q; go("search", q ? { q } : undefined); }

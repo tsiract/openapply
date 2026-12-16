@@ -24,7 +24,7 @@ import { appliedRows, assertNotDuplicate, DuplicateApplicationError, priorFields
 import { companyWebsite } from "../website.js";
 import { loadResume } from "../profile.js";
 import { loadStrategy } from "../strategy.js";
-import { ask, askConfig, askOutreach, askStatus, clearAskThread, compactMessages, loadAskThread, panelDraft, saveAskThread, askStrategy, validateMessages, validateThread, type AskDeps, type AskEvent, type AskMessage } from "../ask.js";
+import { ask, askConfig, askConfigView, askOutreach, askStatus, clearAskThread, compactMessages, loadAskThread, panelDraft, saveAskConfig, saveAskThread, askStrategy, validateMessages, validateThread, type AskDeps, type AskEvent, type AskMessage } from "../ask.js";
 import type { ApplicationStatus, Job, JobFilters } from "../types.js";
 
 export interface ServerOptions {
@@ -190,6 +190,8 @@ export async function startServer(
   const BUILD = new Date().toISOString();
   const load = opts.importer ?? ((name: string) => import(name));
   let actualPort = port;
+  // Where the dashboard listens: loopback by default, else OPENAPPLY_BIND (e.g. 0.0.0.0 for the LAN).
+  const bind = (process.env.OPENAPPLY_BIND ?? "").trim() || "127.0.0.1";
 
   /** Dynamic import of a sibling module; any failure means "not ready". */
   async function mod(name: string): Promise<any> {
@@ -241,14 +243,28 @@ export async function startServer(
     return result;
   }
 
-  const allowedHosts = () => [`127.0.0.1:${actualPort}`, `localhost:${actualPort}`];
+  // The bind address (OPENAPPLY_BIND; loopback by default) and the extra hostnames the dashboard answers on
+  // (OPENAPPLY_ALLOWED_HOSTS, comma-separated; "*" accepts any). A preview/LAN/proxy URL sends its own Host header,
+  // which the loopback default would reject: list it here (or bind to a non-loopback address) to let it through.
+  const loopbackBind = bind === "127.0.0.1" || bind === "localhost" || bind === "::1";
+  const extraHosts = (process.env.OPENAPPLY_ALLOWED_HOSTS ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  const anyHost = extraHosts.includes("*") || !loopbackBind; // a non-loopback bind is itself an opt-in to outside hosts
+  const hostOk = (host?: string): boolean => {
+    if (!host) return true; // an HTTP/1.0 client with no Host header: nothing to rebind against
+    if (anyHost) return true;
+    const h = host.toLowerCase();
+    if (h === `127.0.0.1:${actualPort}` || h === `localhost:${actualPort}` || h === `[::1]:${actualPort}`) return true;
+    return extraHosts.some(e => e === h || e === h.split(":")[0]);
+  };
+  const originOk = (origin: string): boolean => {
+    try { const u = new URL(origin); return /^https?:$/.test(u.protocol) && hostOk(u.host); } catch { return false; }
+  };
 
   function guard(req: IncomingMessage, mutating: boolean): void {
-    const host = req.headers.host;
-    if (host && !allowedHosts().includes(host)) throw new HttpError(403, "Bad Host header");
+    if (!hostOk(req.headers.host)) throw new HttpError(403, "Bad Host header");
     if (!mutating) return;
     const origin = req.headers.origin;
-    if (origin && !allowedHosts().some(h => origin === `http://${h}`)) throw new HttpError(403, "Cross-origin request blocked");
+    if (origin && !originOk(origin)) throw new HttpError(403, "Cross-origin request blocked");
     if (req.headers["x-openapply"] !== "1") throw new HttpError(403, "Missing X-OpenApply header");
   }
 
@@ -292,6 +308,17 @@ export async function startServer(
       if (method === "GET" && b === "browser" && !c) return send(res, 200, await fillBrowser());
       // Whether the Ask panel has a model to talk to, and where a question would be sent. Never the key.
       if (method === "GET" && b === "ask" && !c) return send(res, 200, askStatus(opts.askDeps));
+      // The dashboard's AI settings: which provider answers and what is installed (GET), and setting them from the UI
+      // (PUT) by writing ~/.openapply/ask.json. The saved API key is never sent back, only whether one is on file.
+      if (b === "ask" && c === "config") {
+        if (method === "GET") return send(res, 200, askConfigView(opts.askDeps));
+        if (method === "PUT") {
+          const body = await readBody(req);
+          try { return send(res, 200, saveAskConfig(body, opts.askDeps)); }
+          catch (e) { throw new HttpError(400, (e as Error).message); }
+        }
+        throw new HttpError(405, "Use GET or PUT on /api/ask/config");
+      }
       // A saved Ask thread: the turns the panel keeps between visits, keyed by the client ("job:<id>", "strategy:<co>",
       // "outreach:<id>", "nudge:<id>"). Local only. GET reads it, PUT writes it, DELETE forgets it.
       if (b === "ask" && c === "thread") {
@@ -842,11 +869,13 @@ export async function startServer(
 
   await new Promise<void>((ok, fail) => {
     server.once("error", fail);
-    server.listen(port, "127.0.0.1", () => ok());
+    server.listen(port, bind, () => ok());
   });
   actualPort = (server.address() as AddressInfo).port;
+  // "any" binds (0.0.0.0 / ::) have no one address to print, so the URL still names loopback.
+  const shownHost = bind === "0.0.0.0" || bind === "::" || bind === "" ? "127.0.0.1" : bind;
   return {
-    url: `http://127.0.0.1:${actualPort}`,
+    url: `http://${shownHost.includes(":") ? `[${shownHost}]` : shownHost}:${actualPort}`,
     port: actualPort,
     close: () => new Promise<void>(ok => { server.close(() => ok()); server.closeAllConnections(); }),
   };
