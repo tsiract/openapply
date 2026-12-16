@@ -61,6 +61,8 @@ export interface JobFilters {
   /** Instead of the substring: every name of the place `location` names (search.ts placeNames), each a whole word. */
   locationNames?: string[];
   remote?: boolean;
+  /** Only roles located in the EU/EEA (Switzerland, Norway and Iceland too). */
+  eu?: boolean;
   ats?: Ats;
   postedWithinDays?: number;
   minSalary?: number;

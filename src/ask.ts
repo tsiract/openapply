@@ -60,6 +60,11 @@ export interface AskConfig {
   exaApiKey?: string;
   /** Days a company's research is reused before it is searched again. Default 7. */
   researchMaxAgeDays?: number;
+  /**
+   * How forms are filled. "direct" fills only the employer's or its ATS's own application form and skips
+   * LinkedIn Easy Apply (and any other site-hosted "easy apply" wizard). Default "all".
+   */
+  applyMode?: "direct" | "all";
 }
 export interface AskStatus {
   available: boolean;
@@ -157,6 +162,21 @@ export function fileConfig(): AskConfig {
     return c && typeof c === "object" && !Array.isArray(c) ? c : {};
   } catch { return {}; }
 }
+
+/** Merge a patch into ~/.openapply/ask.json (creating it), leaving every other key — including apiKey — alone. */
+export function saveFileConfig(patch: Record<string, unknown>): AskConfig {
+  const next = { ...fileConfig(), ...patch };
+  writeFileSync(join(home(), "ask.json"), JSON.stringify(next, null, 2) + "\n");
+  return next;
+}
+
+/** How forms get filled (ask.json applyMode): "all" (default) allows Easy Apply; "direct" skips it. */
+export function applyMode(): "direct" | "all" {
+  return fileConfig().applyMode === "direct" ? "direct" : "all";
+}
+
+/** Whether LinkedIn Easy Apply and other site-hosted wizard flows may run. Off when applyMode is "direct". */
+export const easyApplyAllowed = (): boolean => applyMode() !== "direct";
 
 /**
  * Which provider answers. ask.json wins, then OPENAPPLY_ASK_PROVIDER / OPENAPPLY_ASK_MODEL; with neither, the first

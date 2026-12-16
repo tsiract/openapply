@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { Page } from "playwright";
 import * as db from "../db.js";
+import { easyApplyAllowed } from "../ask.js";
 import { paths } from "../paths.js";
 import { loadProfile, loadResume, saveProfile } from "../profile.js";
 import { exclusive } from "../lock.js";
@@ -69,6 +70,10 @@ function assertFormSupported(jobId: string): void {
   const job = db.getJob(jobId);
   if (job && (job.ats === "workday" || isWorkday(job.applyUrl || job.url))) {
     throw new Error(`OpenApply does not fill Workday forms. Open ${job.applyUrl || job.url} and apply in your own browser, then record it with update_application (status submitted) or log_applied_offsite.`);
+  }
+  // Settings → Apply: "direct forms only" drops the site-hosted Easy Apply wizard (LinkedIn) everywhere.
+  if (job && !easyApplyAllowed() && (isLinkedInJobId(jobId) || adapterFor(job.applyUrl || job.url) === "linkedin")) {
+    throw new Error("LinkedIn Easy Apply is off (Settings → Apply: direct forms only). Apply on the company's own site, or turn Easy Apply back on in Settings.");
   }
 }
 
