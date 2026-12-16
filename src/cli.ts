@@ -31,7 +31,7 @@ const HELP = `openapply: free, local job-search agent toolkit
   openapply mcp                  run the MCP server on stdio
   openapply backup [dir] [--keep n]  copy the database and your files to ~/.openapply-backups/<time>
   openapply doctor               check the install
-  openapply connect              show how to add OpenApply to Claude Code, Codex, Cursor
+  openapply connect              show how to add OpenApply to Claude Code, Codex, Cursor, TraeCode
 
 State lives in ${home()} (override with OPENAPPLY_HOME).`;
 
@@ -241,10 +241,9 @@ async function main() {
     case "doctor":
       return doctor();
     case "connect": {
-      const mcp = join(pkgRoot, "dist", "mcp.js");
-      console.log(`Claude Code:\n  claude mcp add -s user openapply -- node ${mcp}\n
-Codex:\n  codex mcp add openapply -- node ${mcp}\n
-Cursor / Claude Desktop / other clients (mcpServers JSON):\n  { "openapply": { "command": "node", "args": ["${mcp}"] } }`);
+      // One source of truth with the dashboard's "Connect your AI agent" step.
+      const { agentSetup } = await import("./setup.js");
+      console.log(agentSetup().agents.map(a => `${a.name}:\n  ${a.command ?? a.json}`).join("\n\n"));
       return;
     }
     default:

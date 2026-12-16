@@ -41,7 +41,9 @@ test("GET /api/setup gives the dashboard get_started's own answer, plus how to c
   assert.ok(s.body.profile.missing.includes("workAuthorizedUS"));
   assert.equal(s.body.index.open, 0);
   assert.equal(s.body.hasTargets, false);
-  assert.match(s.body.agent.command, /^claude mcp add -s user openapply -- node .*dist[/\\]mcp\.js$/);
+  assert.match(s.body.agent.agents[0].command, /^claude mcp add -s user openapply -- node .*dist[/\\]mcp\.js$/);
+  const trae = s.body.agent.agents.find((a: { command?: string }) => /^traecli mcp add openapply/.test(a.command ?? ""));
+  assert.ok(trae, "how to connect TraeCode CLI is offered");
   assert.equal(s.body.agent.connected, false);
 
   const started = await mcp(async call => JSON.parse(((await call("get_started")) as any).content[0].text));

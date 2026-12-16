@@ -771,16 +771,18 @@ function setupSteps(setup) {
     { required: true, done: !!setup.profile?.hasResume, t: "Add your résumé", d: "Every tailored résumé is checked against it.", href: "#/profile?resume=1", go: "Add" },
     { required: true, done: !missing, t: "Fill in your profile", d: missing ? `${plural(missing, "thing")} missing, like work authorization and the roles you want.` : "Done.", href: "#/profile", go: "Open profile" },
     { required: true, done: (setup.index?.open || 0) > 0, t: "Load open roles", d: setup.index?.open ? `${fmtN(setup.index.open)} open roles loaded.` : "Pulls open roles from public company job boards. Takes a few minutes.", sync: true },
-    { required: false, done: !!setup.agent?.connected, t: "Connect your AI agent", d: setup.agent?.connected ? "Your agent has checked in." : "Run this once in a terminal to add OpenApply to Claude Code, then ask your agent to get started.", cmd: setup.agent?.command },
+    { required: false, done: !!setup.agent?.connected, t: "Connect your AI agent", d: setup.agent?.connected ? "Your agent has checked in." : "Run this once in your agent (Claude Code, Codex, Cursor or TraeCode), then ask it to get started.", cmds: setup.agent?.agents || [] },
   ];
 }
+/** One agent's connect command (or JSON snippet) with a Copy button. */
+const setupCmd = (a) => html`<div class="setup-cmd"><span class="muted">${a.name}</span><code>${a.command || a.json}</code><button type="button" class="btn sm ghost" data-action="copy" data-text="${a.command || a.json}" data-msg="Command copied. Paste it in a terminal.">Copy</button></div>`;
 function setupCard(setup) {
   const steps = setupSteps(setup);
   return html`<section class="card panel setup" aria-labelledby="setup-h"><h3 id="setup-h">Get set up</h3>
     <ol class="checklist">${steps.map((c) => html`<li class="${c.done ? "done-t" : ""}">
       <span class="box ${c.done ? "is-done" : "is-due"}" role="img" aria-label="${c.done ? "Done" : "To do"}">${c.done ? icon("tick") : ""}</span>
       <div><div class="t">${c.t}</div><div class="d">${c.d}</div>
-        ${!c.done && c.cmd && html`<div class="setup-cmd"><code>${c.cmd}</code><button type="button" class="btn sm ghost" data-action="copy" data-text="${c.cmd}" data-msg="Command copied. Paste it in a terminal.">Copy</button></div>`}</div>
+        ${!c.done && (c.cmds?.length ? c.cmds.map(setupCmd) : c.cmd ? setupCmd({ name: "", command: c.cmd }) : "")}</div>
       ${c.done ? html`<span></span>` : c.sync ? html`<button class="btn sm" data-action="sync" ${S.syncing ? "disabled" : ""}>${S.syncing ? raw('<span class="spin"></span> Syncing') : html`${icon("sync")} Sync now`}</button>`
         : c.go ? html`<a class="go" href="${c.href}">${c.go}</a>` : html`<span></span>`}
     </li>`)}</ol></section>`;
