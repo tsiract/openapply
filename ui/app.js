@@ -40,6 +40,7 @@ const ICON = {
   pen: '<svg viewBox="0 0 20 20"><path d="M12.8 3.7l3.5 3.5L7.5 16H4v-3.5z"/><path d="M11 5.5l3.5 3.5"/></svg>',
   more: '<svg viewBox="0 0 20 20"><circle cx="4.5" cy="10" r="1.3"/><circle cx="10" cy="10" r="1.3"/><circle cx="15.5" cy="10" r="1.3"/></svg>',
   target: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="3.6"/><circle cx="10" cy="10" r=".6"/></svg>',
+  gear: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.8v2.1M10 15.1v2.1M2.8 10h2.1M15.1 10h2.1M4.9 4.9l1.5 1.5M13.6 13.6l1.5 1.5M4.9 15.1l1.5-1.5M13.6 6.4l1.5-1.5"/></svg>',
 };
 const icon = (k) => raw(ICON[k]);
 
@@ -64,7 +65,7 @@ const S = {
   packSaves: new Map(), // jobId -> the pack save chain still queued or in flight
   packFailed: new Map(), // jobId -> { error, answers, coverLetter }: edits whose save failed after their drawer closed
   mf: { q: "", remote: false, days: "", applied: false },
-  sf: { q: "", location: "", remote: false, anywhere: false, days: "", min: "", sort: "best", interns: false, offset: 0 }, // remote/anywhere: the place toggle; min: lowest match score shown // q: the last keywords, restored with the location on return
+  sf: { q: "", location: "", remote: false, anywhere: false, eu: false, days: "", min: "", sort: "best", interns: false, offset: 0 }, // remote/anywhere: the place toggle; eu: EU/EEA only; min: lowest match score shown // q: the last keywords, restored with the location on return
   pipeFilter: null,
   pf: { q: "", kind: "", sort: "", stale: "show" }, // Pipeline list controls: text filter, In progress kind, sort, may-be-closed postings
   reviewItems: [],
@@ -277,6 +278,7 @@ const NAV = [
   ["pipeline", "Pipeline", "p", "columns"],
   ["search", "Search", "s", "search", "in-more"],
   ["profile", "Profile", "f", "user", "in-more"],
+  ["settings", "Settings", "e", "gear", "in-more"],
 ];
 const MORE = NAV.filter((n) => n[4] === "in-more");
 
@@ -337,7 +339,7 @@ $("#nav").addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#mo
 // router
 
 const view = $("#view");
-const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile };
+const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile, settings: viewSettings };
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -1404,6 +1406,7 @@ async function viewSearch(append = false) {
           <button type="button" aria-pressed="${f.anywhere && !f.remote}" data-action="sf-remote" data-v="any">Anywhere</button>
           <button type="button" aria-pressed="${f.remote}" data-action="sf-remote" data-v="1">Remote</button>
         </div>
+        <button type="button" class="btn ghost sm" aria-pressed="${f.eu}" data-action="sf-eu" title="Only roles located in the EU/EEA (Switzerland, Norway and Iceland too)">EU / EEA</button>
         <label class="sr" for="smin">Lowest match score</label>
         <select class="input" id="smin" data-bind="sf.min" title="Hide roles that match your profile less than this">${[["", "Any score"], ["20", "Score 20+"], ["40", "Score 40+"], ["60", "Score 60+"], ["80", "Score 80+"]].map(([v, l]) => html`<option value="${v}" ${f.min === v ? "selected" : ""}>${l}</option>`)}</select>
         <label class="sr" for="ssort">Sort</label>
@@ -1422,6 +1425,7 @@ async function viewSearch(append = false) {
   if (f.sort && f.sort !== "best") p.set("sort", f.sort);
   if (f.location) p.set("location", f.location);
   if (f.remote) p.set("remote", "1");
+  if (f.eu) p.set("eu", "1");
   if (f.days) p.set("days", f.days);
   let res;
   try { res = await get(`/api/jobs?${p}`); }
@@ -1471,6 +1475,16 @@ function searchTitle(q, f) {
   const where = f.location ? html` in ${f.location}` : f.remote ? ", remote" : "";
   return html`Results for <span style="font-style:italic">${q}</span>${where}`;
 }
+// firstseen.eu-style tags the server derives from the posting: EU/EEA place, visa sponsorship, seniority read from the title.
+function tagChips(t) {
+  if (!t) return "";
+  const chips = [];
+  if (t.eu) chips.push(html`<span class="chip outline" title="Located in the EU/EEA, Switzerland, Norway or Iceland">EU</span>`);
+  if (t.sponsorship === "yes") chips.push(html`<span class="chip outline" title="The posting mentions visa sponsorship">Visa sponsored</span>`);
+  if (t.sponsorship === "no") chips.push(html`<span class="chip outline" title="The posting says sponsorship is not offered">No sponsorship</span>`);
+  if (t.level) chips.push(html`<span class="chip outline" title="Seniority read from the title">${t.level}</span>`);
+  return chips.length ? html` ${chips}` : "";
+}
 function searchRow(j) {
   const app = j.application;
   const sal = salary(j);
@@ -1478,7 +1492,7 @@ function searchRow(j) {
     <div class="c-score">${j.score == null ? "" : scoreRing(j.score)}</div>
     <div class="c-main" style="min-width:0">
       <div class="role"><a href="#" data-action="open-job" data-id="${j.id}">${j.title}</a></div>
-      <div class="sub">${j.company}${j.department ? ` · ${j.department}` : ""} · <span class="muted">${j.ats}</span> ${app ? status(app.status) : ""} ${priorChip(j.priorApplications)}${j.aboveLevel ? html` <span class="chip outline above-level" title="The title is above the highest seniority in your profile targets">Above your level</span>` : ""}</div>
+      <div class="sub">${j.company}${j.department ? ` · ${j.department}` : ""} · <span class="muted">${j.ats}</span> ${app ? status(app.status) : ""} ${priorChip(j.priorApplications)}${tagChips(j.tags)}${j.aboveLevel ? html` <span class="chip outline above-level" title="The title is above the highest seniority in your profile targets">Above your level</span>` : ""}</div>
       <div class="m-line"><span>${locLine(j)}</span>${sal && html`<span>${sal}</span>`}<span>${short(j.postedAt || j.firstSeen)}</span></div>
       ${staleNote(j) && html`<div class="stale-note" style="font-size:12.5px">${staleNote(j)}</div>`}
     </div>
@@ -2311,6 +2325,40 @@ const REGION_OPTS = [
   ["asean", "Southeast Asia (ASEAN)"], ["asia", "Asia (East & South)"], ["middle-east", "Middle East"],
   ["africa", "Africa"], ["oceania", "Oceania (ANZ)"],
 ];
+
+async function viewSettings() {
+  const id = ++S.renderId;
+  paint(id, skeleton(3));
+  let s;
+  try { s = await get("/api/settings"); } catch (e) { return paint(id, errorState(e)); }
+  const mode = s?.applyMode === "direct" ? "direct" : "all";
+  const row = ([val, label, on]) => html`<input type="radio" id="am-${val}" name="applyMode" value="${val}" ${on ? "checked" : ""}><label for="am-${val}">${label}</label>`;
+  paint(id, html`
+    <div class="head"><div><div class="eyebrow">Settings</div><h1 class="title">How OpenApply applies</h1>
+      <p class="lede">Direct forms are the employer's own application page (Greenhouse, Lever, Ashby and the generic filler). Easy Apply is a site-hosted wizard, like LinkedIn's.</p></div></div>
+    <section class="card panel">
+      <h3>Application forms</h3>
+      <p class="help">Saved to <code>ask.json</code> on this machine. It changes what OpenApply fills; it never sends anything.</p>
+      <span class="lbl" id="lb-apply">Which forms to fill</span>
+      <div class="tri" role="radiogroup" aria-labelledby="lb-apply" data-path="applyMode">
+        ${[["direct", "Direct forms only", mode === "direct"], ["all", "Allow Easy Apply too", mode === "all"]].map(row)}
+      </div>
+      <ul class="help">
+        <li><b>Direct forms only</b> — fill the employer's own application form; skip LinkedIn Easy Apply and any other site-hosted wizard everywhere.</li>
+        <li><b>Allow Easy Apply too</b> — also fill LinkedIn's Easy Apply wizard (you still click its final Submit yourself).</li>
+      </ul>
+      <p class="hint" id="settings-msg" role="status" hidden></p>
+    </section>`);
+  $('.tri[data-path="applyMode"]', view)?.addEventListener("change", async (e) => {
+    const msg = $("#settings-msg");
+    try {
+      await api("PUT", "/api/settings", { applyMode: e.target.value });
+      if (msg) { msg.textContent = e.target.value === "direct" ? "Saved. Easy Apply is off." : "Saved. Easy Apply is allowed."; msg.hidden = false; }
+    } catch (err) {
+      if (msg) { msg.textContent = err.message; msg.hidden = false; }
+    }
+  });
+}
 
 async function viewProfile() {
   const id = ++S.renderId;
@@ -3533,7 +3581,7 @@ function zoom(src) {
 }
 
 function shortcuts() {
-  const rows = [[[IS_MAC ? "⌘" : "Ctrl", "K"], "Find anything: people, companies, applications, answers"], [["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "b"], "Scoreboard"], [["g", "r"], "Review"], [["g", "w"], "Answers to write"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["Esc"], "Close panel"]];
+  const rows = [[[IS_MAC ? "⌘" : "Ctrl", "K"], "Find anything: people, companies, applications, answers"], [["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "b"], "Scoreboard"], [["g", "r"], "Review"], [["g", "w"], "Answers to write"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["g", "e"], "Settings"], [["Esc"], "Close panel"]];
   confirmModal({ title: "Keyboard shortcuts", body: html`<dl class="shortcuts">${rows.map(([keys, l]) => html`<dt>${keys.map((k) => html`<kbd>${k}</kbd>`)}</dt><dd>${l}</dd>`)}</dl>`, ok: "Got it", cancel: "Close" });
 }
 
@@ -3629,7 +3677,7 @@ document.addEventListener("keydown", async (e) => {
   const k = e.key;
   if (gPending && Date.now() - gPending < 1200) {
     gPending = 0;
-    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile" };
+    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile", e: "settings" };
     if (map[k]) { e.preventDefault(); closeDrawer(); go(map[k]); }
     return;
   }
@@ -3848,6 +3896,7 @@ document.addEventListener("click", async (e) => {
     case "mf-applied": S.mf.applied = !S.mf.applied; a.setAttribute("aria-pressed", String(S.mf.applied)); viewMatches(); break;
     case "mf-remote": S.mf.remote = a.dataset.v === "1"; $$('[data-action="mf-remote"]').forEach((b) => b.setAttribute("aria-pressed", String(b === a))); viewMatches(); break;
     case "sf-remote": S.sf.remote = a.dataset.v === "1"; S.sf.anywhere = a.dataset.v === "any"; $$('[data-action="sf-remote"]').forEach((b) => b.setAttribute("aria-pressed", String(b === a))); viewSearch(); break;
+    case "sf-eu": S.sf.eu = !S.sf.eu; viewSearch(); break;
     case "pf-kind": S.pf.kind = a.dataset.v; viewPipeline(true); break;
     case "sf-sort-score": S.sf.sort = S.sf.sort === "score" ? "best" : "score"; viewSearch(); break;
     case "sf-show": {

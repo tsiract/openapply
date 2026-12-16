@@ -145,6 +145,8 @@ const JOBS = [
   J({ ats: "greenhouse", slug: "verdant", nid: "3301299", company: "Verdant", title: "Senior Product Manager, Marketplace", location: "Chicago, IL", remote: false, salaryMin: 165000, salaryMax: 185000, h: 520, department: "Product", url: "https://boards.greenhouse.io/verdant/jobs/3301299", description: generic("Verdant", "Senior Product Manager for the Marketplace", "A marketplace for regenerative farm supply.") }),
   J({ ats: "lever", slug: "copperkettle", nid: "aa01-77fe", company: "Copper Kettle", title: "Product Manager, Restaurant OS", location: "Denver, CO", remote: false, salaryMin: 140000, salaryMax: 160000, h: 600, department: "Product", url: "https://jobs.lever.co/copperkettle/aa01-77fe", description: generic("Copper Kettle", "Product Manager for Restaurant OS", "Point of sale and back office for independent restaurants.") }),
   J({ ats: "hn", slug: "hn", nid: "41822010", company: "Glasswing", title: "Founding Product Manager", location: "New York, NY (on site)", remote: false, h: 180, department: undefined, url: "https://news.ycombinator.com/item?id=41822010", description: generic("Glasswing", "Founding Product Manager", "Seed-stage, 9 people, building AI tooling for accountants.") }),
+  J({ ats: "greenhouse", slug: "nordwind", nid: "7700112", company: "Nordwind", title: "Senior Product Manager, Payments", location: "Berlin, Germany", remote: false, salaryMin: 90000, salaryMax: 110000, salaryCurrency: "EUR", h: 40, department: "Product", url: "https://boards.eu.greenhouse.io/nordwind/jobs/7700112", description: "We offer visa sponsorship for this role. Wir sind ein Team in Berlin und suchen Erfahrung im Payments-Bereich. Bewerbung auf Deutsch oder Englisch möglich." }),
+  J({ ats: "lever", slug: "canalworks", nid: "dd44-1f20", company: "Canalworks", title: "Product Lead, Logistics", location: "Amsterdam, Netherlands", remote: false, salaryMin: 95000, salaryMax: 120000, salaryCurrency: "EUR", h: 66, department: "Product", url: "https://jobs.eu.lever.co/canalworks/dd44-1f20", description: "This role is not able to sponsor visas. Nous sommes une equipe a Amsterdam: rejoindre notre equipe demande des connaissances du secteur logistique." }),
 ];
 
 // Applications from before OpenApply (import_history): closed placeholder jobs, as the server makes them.
@@ -172,6 +174,20 @@ const WEBSITES = { fieldnote: "https://fieldnote.example", tessellate: "https://
 
 const byId = (id) => JOBS.find((j) => j.id === id);
 const jid = (slug) => JOBS.find((j) => j.boardSlug === slug).id;
+
+// Mirrors src/eu.ts for the offline demo: where a posting is, how senior, and what its text says about a visa.
+const EU_COUNTRIES = /\b(austria|belgium|bulgaria|croatia|cyprus|czechia|czech republic|denmark|estonia|finland|france|germany|greece|hungary|ireland|italy|latvia|lithuania|luxembourg|malta|netherlands|holland|poland|portugal|romania|slovakia|slovenia|spain|sweden|norway|iceland|liechtenstein|switzerland|europe|european union|eu|eea)\b/i;
+const EU_CODES = /\b(AT|BE|BG|HR|CY|CZ|DK|EE|FI|FR|DE|GR|HU|IE|IT|LV|LT|LU|MT|NL|PL|PT|RO|SK|SI|ES|SE|NO|IS|LI|CH)\b/;
+const LEVELS = [["intern", /\b(interns?hip|intern|co-?op|apprentice|trainee|working student)\b/i], ["executive", /\b(chief|ceo|cto|cfo|coo|founder|president|owner)\b/i], ["director", /\b(director|head of|vice president|v[pc]|svp|evp)\b/i], ["lead", /\b(lead|principal|staff|architect|supervisor)\b/i], ["senior", /\b(senior|snr|experienced)\b/i], ["junior", /\b(junior|entry[- ]level|graduate|associate)\b/i]];
+const LANG_WORDS = [["German", /\b(und|der|die|das|nicht|sind|wir|eine|bewerbung|erfahrung|kenntnisse|deutsch)\b/g], ["French", /\b(et|nous|vous|pour|avec|dans|rejoindre|candidature|connaissances|notre|equipe)\b/g], ["Dutch", /\b(het|een|wij|met|voor|niet|zijn|onze|ervaring|functie|kennis)\b/g]];
+function euTagsOf(j) {
+  const loc = j.location || "", text = (j.description || "").toLowerCase();
+  const sponsor = /\bno\s+(visa\s+)?sponsorship\b|\bsponsorship\s+not\b|\b(not|unable|cannot)\b[^.]{0,30}\bsponsor|\bwithout\s+(visa\s+)?sponsorship\b/.test(text) ? "no"
+    : /\bvisa\s+sponsorship\b|\bsponsorship\s+(available|offered|provided)\b/.test(text) ? "yes" : undefined;
+  const level = LEVELS.find(([, re]) => re.test(j.title || ""))?.[0];
+  const lang = LANG_WORDS.map(([l, re]) => [l, (text.match(re) || []).length]).sort((a, b) => b[1] - a[1])[0];
+  return { eu: EU_COUNTRIES.test(loc) || EU_CODES.test(loc), ...(level ? { level } : {}), ...(sponsor ? { sponsorship: sponsor } : {}), ...(lang[1] >= 5 ? { language: lang[0] } : {}) };
+}
 
 const MATCHES = [
   ["tessellate", 94, ["Title matches \"Group Product Manager\"", "Remote (US)", "Keywords: developer tools, platform", "$210k to $245k clears your floor"]],
@@ -570,10 +586,11 @@ export function createDemo() {
       if (q.location) list = list.filter((j) => j.location.toLowerCase().includes(q.location.toLowerCase()));
       if (q.company) list = list.filter((j) => j.company.toLowerCase().includes(q.company.toLowerCase()));
       if (q.remote === "1") list = list.filter((j) => j.remote);
+      if (q.eu === "1") list = list.filter((j) => euTagsOf(j).eu);
       if (q.days) list = list.filter((j) => ageDays(j) <= Number(q.days));
       list.sort((a, b) => Date.parse(b.postedAt) - Date.parse(a.postedAt));
       const off = Number(q.offset || 0), lim = Number(q.limit || 20);
-      return { total: list.length, jobs: list.slice(off, off + lim).map((j) => ({ ...trunc(j), ...priorFields(j), ...(S.apps[j.id] ? { application: { status: S.apps[j.id].status, submittedAt: S.apps[j.id].submittedAt } } : {}) })) };
+      return { total: list.length, jobs: list.slice(off, off + lim).map((j) => ({ ...trunc(j), tags: euTagsOf(j), ...priorFields(j), ...(S.apps[j.id] ? { application: { status: S.apps[j.id].status, submittedAt: S.apps[j.id].submittedAt } } : {}) })) };
     }
     if (method === "GET" && p === "/api/matches") {
       let list = MATCHES.map(([slug, score, reasons]) => ({ job: trunc(byId(jid(slug))), score, reasons, ...priorFields(byId(jid(slug))) }));
@@ -689,6 +706,10 @@ export function createDemo() {
       const b = body || {};
       S.profile = { ...S.profile, ...b, targets: { ...S.profile.targets, ...(b.targets || {}) }, eeo: { ...S.profile.eeo, ...(b.eeo || {}) }, savedAnswers: { ...S.profile.savedAnswers, ...(b.savedAnswers || {}) } };
       return S.profile;
+    }
+    if (p === "/api/settings") {
+      if (method === "PUT") S.applyMode = body?.applyMode === "direct" ? "direct" : "all";
+      return { applyMode: S.applyMode || "all" };
     }
     if (p === "/api/find") {
       // A small stand-in for the server's find: every word must appear in one of a record's fields.

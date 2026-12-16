@@ -19,12 +19,13 @@ import { recordVoice } from "../voice.js";
 import type { Outreach } from "../types.js";
 import { findEverywhere } from "../find.js";
 import { focusedSearch, type FocusSort } from "../focus.js";
+import { euTags } from "../eu.js";
 import { levelAbove, matchScores, placeNames, readPlace, relevanceWeight } from "../search.js";
 import { appliedRows, assertNotDuplicate, DuplicateApplicationError, priorFields } from "../prior.js";
 import { companyWebsite } from "../website.js";
 import { loadResume } from "../profile.js";
 import { loadStrategy } from "../strategy.js";
-import { ask, askConfig, askConfigView, askOutreach, askStatus, clearAskThread, compactMessages, loadAskThread, panelDraft, saveAskConfig, saveAskThread, askStrategy, validateMessages, validateThread, type AskDeps, type AskEvent, type AskMessage } from "../ask.js";
+import { ask, askConfig, askConfigView, askOutreach, askStatus, applyMode, clearAskThread, compactMessages, loadAskThread, panelDraft, saveAskConfig, saveAskThread, saveFileConfig, askStrategy, validateMessages, validateThread, type AskDeps, type AskEvent, type AskMessage } from "../ask.js";
 import type { ApplicationStatus, Job, JobFilters } from "../types.js";
 
 export interface ServerOptions {
@@ -352,6 +353,14 @@ export async function startServer(
         if (!config) throw new HttpError(503, reason ?? "Ask is not set up");
         return send(res, 200, { messages: await compactMessages(messages, config, opts.askDeps) });
       }
+      // How OpenApply applies (ask.json applyMode), edited by the Settings page. GET reads, PUT writes that one key.
+      if (method === "GET" && b === "settings" && !c) return send(res, 200, { applyMode: applyMode() });
+      if (method === "PUT" && b === "settings" && !c) {
+        const body = await readBody(req);
+        if (body.applyMode !== "direct" && body.applyMode !== "all") throw new HttpError(400, 'applyMode must be "direct" or "all"');
+        saveFileConfig({ applyMode: body.applyMode });
+        return send(res, 200, { applyMode: applyMode() });
+      }
       // A question about one strategy card (a lead company in strategy.json), streamed like a job's. Read-only.
       if (method === "POST" && b === "strategy" && c === "ask" && !d) {
         const body = await readBody(req);
@@ -430,6 +439,7 @@ export async function startServer(
         const f: JobFilters = {
           query: q.get("q") || undefined, location: q.get("location") || undefined,
           company: q.get("company") || undefined, remote: q.get("remote") === "1" ? true : undefined,
+          eu: q.get("eu") === "1" ? true : undefined,
           postedWithinDays: num(q, "days"), limit: num(q, "limit"), offset: num(q, "offset"),
         };
         // Trailing place words ("... new york") become the location filter; the reply says what was searched.
@@ -440,12 +450,12 @@ export async function startServer(
           const sort = q.get("sort");
           if (sort && !["best", "score", "recent"].includes(sort)) throw new HttpError(400, "sort must be best, score or recent");
           const r = focusedSearch({ ...filters, locationNames: placeNames(filters.location), anywhere: q.get("anywhere") === "1",
-            includeInterns: q.get("interns") === "1", minScore: num(q, "min_score"), sort: (sort || undefined) as FocusSort | undefined });
+            eu: q.get("eu") === "1", includeInterns: q.get("interns") === "1", minScore: num(q, "min_score"), sort: (sort || undefined) as FocusSort | undefined });
           const rows = appliedRows();
           const own = new Map(listApplications().map(a => [a.jobId, a]));
           return send(res, 200, { total: r.total, hidden: r.hidden, places: r.places, capped: r.capped, ...(interpreted ? { interpreted } : {}), jobs: r.jobs.map(j => {
             const a = own.get(j.id);
-            return { ...trunc(j), score: j.score, ...(j.aboveLevel ? { aboveLevel: true } : {}), ...(j.titleMatch ? { titleMatch: j.titleMatch } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
+            return { ...trunc(j), score: j.score, tags: euTags(j), ...(j.aboveLevel ? { aboveLevel: true } : {}), ...(j.titleMatch ? { titleMatch: j.titleMatch } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
           }) });
         }
         const above = levelAbove();
@@ -456,7 +466,7 @@ export async function startServer(
         const scores = matchScores(r.jobs);
         return send(res, 200, { total: r.total, ...(interpreted ? { interpreted } : {}), jobs: r.jobs.map(j => {
           const a = own.get(j.id);
-          return { ...trunc(j), score: scores.get(j.id), ...(above(j.title) ? { aboveLevel: true } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
+          return { ...trunc(j), score: scores.get(j.id), tags: euTags(j), ...(above(j.title) ? { aboveLevel: true } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
         }) });
       }
       if (b === "jobs" && c) {

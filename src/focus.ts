@@ -1,5 +1,6 @@
 import { ftsQuery, getDb, rowToJob } from "./db.js";
 import { fold } from "./prior.js";
+import { isEuLocation } from "./eu.js";
 import { aboveTargetLevel, placeFit, scoreJob } from "./match.js";
 import { loadProfile, loadResume } from "./profile.js";
 import { targetLocations } from "./regions.js";
@@ -20,6 +21,8 @@ export interface FocusFilters {
   location?: string;
   locationNames?: string[];
   remote?: boolean;
+  /** true: only roles located in the EU/EEA (Switzerland, Norway and Iceland too). */
+  eu?: boolean;
   /** true: every place, not just the profile's targets. */
   anywhere?: boolean;
   postedWithinDays?: number;
@@ -91,6 +94,7 @@ export function focusedSearch(f: FocusFilters, profile: Profile | undefined = lo
   for (const r of rows.slice(0, CAP)) {
     const j = rowToJob(r as any);
     if (names && !names.some(re => re.test(j.location))) continue;
+    if (f.eu && !isEuLocation(j.location)) continue; // an opt-in narrowing filter, like Remote: nothing to offer back
     const tm = f.query?.trim() ? titleMatch(f.query, j.title, j.company) : "words";
     if (!tm) { hidden.looseMatch++; continue; }
     if (!f.includeInterns && INTERN.test(j.title)) { hidden.interns++; continue; }

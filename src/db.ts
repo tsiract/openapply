@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ensureHome, paths } from "./paths.js";
+import { isEuLocation } from "./eu.js";
 import { boardCompany, companyFromBase, detectRemote, slugBase, truncateWords } from "./text.js";
 import type {
   Application, ApplicationEvent, ApplicationStatus, Board, Job, JobFilters, NormalizedJob,
@@ -396,6 +397,10 @@ export function searchJobs(f: JobFilters = {}): { total: number; jobs: Job[] } {
     where.push("oa_place(jobs.location)");
   } else if (f.location) { where.push("lower(jobs.location) LIKE ?"); args.push(`%${f.location.toLowerCase()}%`); }
   if (f.remote !== undefined) { where.push("jobs.remote = ?"); args.push(f.remote ? 1 : 0); }
+  if (f.eu) {
+    d.function("oa_eu", loc => (isEuLocation(String(loc ?? "")) ? 1 : 0));
+    where.push("oa_eu(jobs.location)");
+  }
   if (f.ats) { where.push("jobs.ats = ?"); args.push(f.ats); }
   if (f.postedWithinDays != null && Number.isFinite(f.postedWithinDays)) {
     const days = Math.min(Math.max(f.postedWithinDays, 1), 3650);
