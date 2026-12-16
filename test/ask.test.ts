@@ -149,6 +149,49 @@ test("claude-cli: an error result is thrown", async () => {
   await assert.rejects(collect(ask(ID, Q, {}, deps)), /Not logged in/);
 });
 
+test("provider choice: OPENAPPLY_AGENT=trae puts TraeCode CLI first, and its model defaults to auto", () => {
+  const deps = { hasClaude: () => true, hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae" } };
+  const { config } = askConfig(deps);
+  assert.equal(config?.provider, "trae-cli");
+  assert.equal(config?.model, "auto");
+  assert.equal(askConfig({ hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae", OPENAPPLY_ASK_MODEL: "gpt-5" } }).config?.model, "gpt-5");
+  // selected but missing, with claude installed: it falls back to claude; selected by name, it says so.
+  assert.equal(askConfig({ hasClaude: () => true, hasTrae: () => false, env: { OPENAPPLY_AGENT: "trae" } }).config?.provider, "claude-cli");
+  assert.match(askConfig({ hasTrae: () => false, env: { OPENAPPLY_ASK_PROVIDER: "trae-cli" } }).reason!, /traecli command was not found/);
+  const st = askStatus({ hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae" } });
+  assert.equal(st.available, true);
+  assert.equal(st.label, "TraeCode CLI");
+  assert.match(st.sendsTo!, /TraeCode login/);
+});
+
+test("trae-cli: streams the answer from JSONL events, prompt on stdin, auto model, read-only sandbox and the OpenApply MCP server", async () => {
+  let args: string[] = [];
+  const script = `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+    const out=o=>console.log(JSON.stringify(o));
+    out({type:"thread.started"});
+    out({type:"item.completed",item:{type:"agent_message",text:s.includes("Which project")&&s.includes("<posting>")?"Lead with Globex.":"MISSING"}});
+    out({type:"turn.completed"});});`;
+  const deps = { hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae" }, spawn: (_c: string, a: string[], o: object) => { args = a; return spawn(process.execPath, ["-e", script], o); } };
+  assert.equal(await collect(ask(ID, Q, {}, deps)), "Lead with Globex.");
+  assert.equal(args[0], "exec");
+  assert.ok(args.includes("--json"));
+  assert.equal(args[args.indexOf("-m") + 1], "auto");
+  assert.equal(args[args.indexOf("--sandbox") + 1], "read-only");
+  assert.ok(args.includes("--skip-git-repo-check"));
+  const cfg = args.flatMap((a, i) => a === "-c" ? [args[i + 1]] : []);
+  assert.ok(cfg.some(c => c.startsWith("mcp_servers.openapply.command=")), cfg.join("; "));
+  assert.ok(cfg.some(c => /^mcp_servers\.openapply\.args=\[".*mcp\.js"\]$/.test(c)), cfg.join("; "));
+  const tools = cfg.find(c => c.startsWith("mcp_servers.openapply.enabled_tools="))!;
+  assert.deepEqual(JSON.parse(tools.slice("mcp_servers.openapply.enabled_tools=".length)), ASK_TOOLS.map(t => t.replace("mcp__openapply__", "")));
+  assert.ok(ASK_TOOLS.every(t => !/save|update|submit|fill|log_|draft|import|apply_/.test(t.replace("mcp__openapply__", ""))));
+});
+
+test("trae-cli: a turn.failed event is thrown", async () => {
+  const script = `console.log(JSON.stringify({type:"turn.failed",error:{message:"Not logged in"}}))`;
+  const deps = { hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae" }, spawn: (_c: string, _a: string[], o: object) => spawn(process.execPath, ["-e", script], o) };
+  await assert.rejects(collect(ask(ID, Q, {}, deps)), /Not logged in/);
+});
+
 test("openai: streams chat completion deltas from any compatible endpoint", async () => {
   const sse = ["Lead ", "with Globex."].map(t => `data: ${JSON.stringify({ choices: [{ delta: { content: t } }] })}\n\n`).join("") + "data: [DONE]\n\n";
   const srv = await fake(() => ({ type: "text/event-stream", body: sse }));

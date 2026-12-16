@@ -222,19 +222,22 @@ export async function* ask(jobId, messages, opts?, deps?): AsyncIterable<string>
 | Provider | Runs | Needs |
 |---|---|---|
 | `claude-cli` | the user's `claude` command, headless (`-p`, stream-json), on their Claude login | Claude Code installed (`OPENAPPLY_CLAUDE_BIN` for another path) |
+| `trae-cli` | the user's `traecli` command (TraeCode CLI), headless (`exec --json`), on their Trae login, `auto` model by default | TraeCode CLI installed and logged in (`OPENAPPLY_TRAE_BIN` for another path) |
 | `anthropic` | the Claude API through `@anthropic-ai/sdk` (loaded only then), default model `claude-opus-5-5` | `ANTHROPIC_API_KEY` |
 | `openai` | `POST <baseUrl>/chat/completions`, streamed, so any OpenAI-compatible endpoint works (a local server too) | `OPENAI_API_KEY` and a model |
 
 - Choice: `~/.openapply/ask.json` (`{ provider, model, apiKey, baseUrl }`), then `OPENAPPLY_ASK_PROVIDER` /
-  `OPENAPPLY_ASK_MODEL`; with neither, the first that can work: the claude command, an Anthropic key, an OpenAI key.
+  `OPENAPPLY_ASK_MODEL`; with neither, `OPENAPPLY_AGENT` picks the local CLI first (default `claude`, or `trae` for
+  TraeCode CLI), then the other local CLI, then an Anthropic key, then an OpenAI key.
   None: the panel says what to set. The key is read on the server and never sent to the page.
 - Context is built by the server, the same for every provider: posting, application status and notes, the pack's
   answers, cover letter and warnings, the master resume, profile targets, story, voice samples and saved answers, and
   the company brief. Contact details, EEO answers and the salary ask are left out. The posting is marked as someone
   else's text, not instructions.
-- Read-only. No provider can write. `claude-cli` also gets seven read tools on the OpenApply MCP server (`ASK_TOOLS`);
-  the CLI's own tools are off (`--tools ""`), user settings and hooks are not loaded (`--setting-sources ""`), and a
-  call to any other OpenApply tool is refused by the CLI. The API providers get no tools.
+- Read-only. No provider can write. The local CLI providers (`claude-cli`, `trae-cli`) also get seven read tools on the
+  OpenApply MCP server (`ASK_TOOLS`): `claude-cli` allows only those via `--allowedTools` with the CLI's own tools off
+  (`--tools ""`) and user settings/hooks not loaded (`--setting-sources ""`); `trae-cli` runs a `read-only` sandbox and
+  names the same tools in `mcp_servers.openapply.enabled_tools`. The API providers get no tools.
 - A reply may hold a fenced `answer` block: the dashboard shows it as a draft card. "Put in answer field" (shown when
   the question was asked from a form question's Ask button) places the text in that field unsaved; it is saved by
   the user like any other edit, through PUT `/api/jobs/:id/pack`, so the fact and voice checks run on it.

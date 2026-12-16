@@ -323,9 +323,15 @@ async function doctor() {
   // Optional pieces: reported, never a failure.
   const note = (msg: string) => console.log(`note  ${msg}`);
   const { spawnSync } = await import("node:child_process");
-  const { claudeBin } = await import("./paths.js");
-  const claude = spawnSync(claudeBin(), ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
-  note(claude ? `claude command found (${claudeBin()}): dashboard Draft and Ask use it` : "claude command not found: dashboard Draft is off; Ask can use ANTHROPIC_API_KEY or OPENAI_API_KEY instead (set OPENAPPLY_CLAUDE_BIN if it is installed elsewhere)");
+  const { agentBin, agentCli, agentModel } = await import("./paths.js");
+  const agent = agentCli();
+  const bin = agentBin();
+  const name = agent === "trae" ? "traecli" : "claude";
+  const found = spawnSync(bin, ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
+  note(found
+    ? `${name} command found (${bin}): dashboard Draft and Ask use it with the ${agentModel()} model`
+    : `${name} command not found: dashboard Draft and Ask are off (install ${name}, or set ${agent === "trae" ? "OPENAPPLY_TRAE_BIN" : "OPENAPPLY_CLAUDE_BIN"}); Ask can still use ANTHROPIC_API_KEY or OPENAI_API_KEY`);
+  note(`agent CLI: OPENAPPLY_AGENT=${agent} (set it to ${agent === "trae" ? "claude" : "trae"} to switch)`);
   const { texEngine } = await import("./pdf.js");
   const tex = texEngine();
   note(tex ? `TeX engine ${tex}: LaTeX cover letters on` : "no TeX engine: cover letters render as HTML (install tectonic for LaTeX)");

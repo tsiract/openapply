@@ -11,7 +11,7 @@ import { voiceCheck } from "./truth.js";
 import { voiceFix } from "./voice-guide.js";
 import { getJobFull } from "./details.js";
 import { companyBrief } from "./intel.js";
-import { claudeBin as resolveClaudeBin, home, pkgRoot } from "./paths.js";
+import { agentCli, claudeBin as resolveClaudeBin, home, pkgRoot, traeBin as resolveTraeBin } from "./paths.js";
 import { loadProfile, loadResume } from "./profile.js";
 import { loadStrategy, type StrategyConfig } from "./strategy.js";
 import { loadPack } from "./tailor.js";
@@ -24,13 +24,14 @@ import { VOICE_RULE, voiceBlock, voiceCount } from "./voice.js";
  * The dashboard's Ask panel: a question about one job, answered by a model the user already has.
  *
  * Every provider gets the same thing: a system prompt, the job's materials as one context block, and the chat so
- * far. It returns text as it is written. Three providers:
+ * far. It returns text as it is written. Four providers:
  *   claude-cli  the user's own `claude` command (their Claude login, no key). Also gets read-only OpenApply tools.
+ *   trae-cli    the user's own `traecli` (TraeCode CLI) command, headless `exec`. Read-only OpenApply tools too.
  *   anthropic   the Claude API with an API key.
  *   openai      any OpenAI-compatible chat completions endpoint with an API key (baseUrl can point at a local server).
  * Nothing here writes to the pipeline, a pack or the profile.
  */
-export type AskProviderName = "claude-cli" | "anthropic" | "openai";
+export type AskProviderName = "claude-cli" | "trae-cli" | "anthropic" | "openai";
 export interface AskMessage { role: "user" | "assistant"; content: string }
 export interface AskConfig {
   provider?: AskProviderName; model?: string; apiKey?: string; baseUrl?: string;
@@ -86,6 +87,8 @@ export interface AskDeps {
   spawn?: (cmd: string, args: string[], opts: object) => ChildProcess;
   /** Whether the `claude` command runs (tests). */
   hasClaude?: () => boolean;
+  /** Whether the `traecli` command runs (tests). */
+  hasTrae?: () => boolean;
   env?: NodeJS.ProcessEnv;
   /** Replaces the provider call (tests). */
   stream?: (req: AskRequest) => AsyncIterable<string>;
@@ -103,11 +106,11 @@ export interface AskRequest {
   webSearch?: boolean;
 }
 
-const PROVIDERS: AskProviderName[] = ["claude-cli", "anthropic", "openai"];
+const PROVIDERS: AskProviderName[] = ["claude-cli", "trae-cli", "anthropic", "openai"];
 export const ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5";
 /** Models that take the server-side refusal fallback (the request is re-run on another model if one declines). */
 const FALLBACK_MODELS = new Set(["claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"]);
-/** OpenApply tools the claude-cli provider may call. All read; anything else is refused by the CLI. */
+/** OpenApply tools the local CLI providers (claude-cli, trae-cli) may call. All read; anything else is refused. */
 export const ASK_TOOLS = ["get_job", "get_application_pack", "search_jobs", "list_applications", "pipeline_summary", "company_brief", "list_outreach"]
   .map(t => `mcp__openapply__${t}`);
 const MAX_POSTING = 14_000;
@@ -135,11 +138,18 @@ export function aboutUser(): string | undefined {
 }
 
 const claudeBin = (env: NodeJS.ProcessEnv) => resolveClaudeBin(env);
+const traeBin = (env: NodeJS.ProcessEnv) => resolveTraeBin(env);
 let claudeFound: boolean | undefined;
+let traeFound: boolean | undefined;
 function hasClaude(deps: AskDeps): boolean {
   if (deps.hasClaude) return deps.hasClaude();
   claudeFound ??= spawnSync(claudeBin(deps.env ?? process.env), ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
   return claudeFound;
+}
+function hasTrae(deps: AskDeps): boolean {
+  if (deps.hasTrae) return deps.hasTrae();
+  traeFound ??= spawnSync(traeBin(deps.env ?? process.env), ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
+  return traeFound;
 }
 
 /** ~/.openapply/ask.json, if the user wrote one: { provider, model, apiKey, baseUrl }. */
@@ -159,21 +169,27 @@ export function fileConfig(): AskConfig {
 }
 
 /**
- * Which provider answers. ask.json wins, then OPENAPPLY_ASK_PROVIDER / OPENAPPLY_ASK_MODEL; with neither, the first
- * that can work: the claude command, then ANTHROPIC_API_KEY, then OPENAI_API_KEY.
+ * Which provider answers. ask.json wins, then OPENAPPLY_ASK_PROVIDER / OPENAPPLY_ASK_MODEL; with neither, the CLI
+ * OPENAPPLY_AGENT names first (default claude), then the other local CLI, then ANTHROPIC_API_KEY, then OPENAI_API_KEY.
  */
 export function askConfig(deps: AskDeps = {}): { config?: AskRequest["config"]; reason?: string } {
   const env = deps.env ?? process.env;
   const file = fileConfig();
   const named = file.provider ?? (env.OPENAPPLY_ASK_PROVIDER as AskProviderName | undefined);
-  if (named && !PROVIDERS.includes(named)) return { reason: `Unknown Ask provider "${named}". Use claude-cli, anthropic or openai.` };
+  if (named && !PROVIDERS.includes(named)) return { reason: `Unknown Ask provider "${named}". Use claude-cli, trae-cli, anthropic or openai.` };
   const model = file.model ?? env.OPENAPPLY_ASK_MODEL;
   const key = (p: AskProviderName) => file.apiKey ?? (p === "anthropic" ? env.ANTHROPIC_API_KEY : p === "openai" ? env.OPENAI_API_KEY : undefined);
-  const provider = named ?? (hasClaude(deps) ? "claude-cli" : env.ANTHROPIC_API_KEY ? "anthropic" : env.OPENAI_API_KEY ? "openai" : undefined);
-  if (!provider) return { reason: "Ask needs a model: install Claude Code (the claude command), or set ANTHROPIC_API_KEY or OPENAI_API_KEY, then restart the dashboard." };
+  const order: AskProviderName[] = agentCli(env) === "trae" ? ["trae-cli", "claude-cli"] : ["claude-cli", "trae-cli"];
+  const provider = named ?? order.find(p => (p === "trae-cli" ? hasTrae(deps) : hasClaude(deps)))
+    ?? (env.ANTHROPIC_API_KEY ? "anthropic" : env.OPENAI_API_KEY ? "openai" : undefined);
+  if (!provider) return { reason: "Ask needs a model: install Claude Code (the claude command) or TraeCode CLI (traecli), or set ANTHROPIC_API_KEY or OPENAI_API_KEY, then restart the dashboard." };
   if (provider === "claude-cli") {
     if (!hasClaude(deps)) return { reason: "The claude command was not found. Install Claude Code, or set OPENAPPLY_CLAUDE_BIN to its path." };
     return { config: { provider, model, connectors: Array.isArray(file.connectors) ? file.connectors : undefined } };
+  }
+  if (provider === "trae-cli") {
+    if (!hasTrae(deps)) return { reason: "The traecli command was not found. Install TraeCode CLI, or set OPENAPPLY_TRAE_BIN to its path." };
+    return { config: { provider, model: model ?? "auto" } };
   }
   const apiKey = key(provider);
   const baseUrl = file.baseUrl ?? (provider === "openai" ? env.OPENAI_BASE_URL : env.ANTHROPIC_BASE_URL);
@@ -200,6 +216,7 @@ export function askStatus(deps: AskDeps = {}): AskStatus {
     const reads = connectorsOf(config).map(c => c.reads);
     return { available: true, provider, model, label: "Claude Code", sendsTo: "Anthropic, through your Claude login", about, ...(reads.length ? { reads } : {}), ...extra };
   }
+  if (provider === "trae-cli") return { available: true, provider, model, label: "TraeCode CLI", sendsTo: "Trae, through your TraeCode login", about, ...extra };
   if (provider === "anthropic") return { available: true, provider, model, label: "Claude API", sendsTo: baseUrl ? hostOf(baseUrl) : "Anthropic, billed to your API key", about, ...extra };
   return { available: true, provider, model, label: baseUrl ? hostOf(baseUrl) : "OpenAI API", sendsTo: baseUrl ? hostOf(baseUrl) : "OpenAI, billed to your API key", about, ...extra };
 }
@@ -579,6 +596,69 @@ async function* claudeCli(req: AskRequest, deps: AskDeps): AsyncIterable<string>
 }
 
 // ---------------------------------------------------------------------------
+// trae-cli (TraeCode CLI, headless `traecli exec`; a fork of the Codex CLI)
+
+async function* traeCli(req: AskRequest, deps: AskDeps): AsyncIterable<string> {
+  const env = deps.env ?? process.env;
+  const dir = join(home(), "runs");
+  mkdirSync(dir, { recursive: true });
+  const last = join(dir, `trae-${process.pid}-${Date.now()}.md`);
+  // traecli has no --system-prompt flag (it inherits the Codex CLI surface), so the system prompt opens the prompt text.
+  const turns = withContext(req.context, req.messages);
+  const prompt = turns.length === 1 ? turns[0].content
+    : `${turns.slice(0, -1).map(m => `${m.role === "user" ? "User" : "You"}: ${m.content}`).join("\n\n")}\n\nUser: ${turns.at(-1)!.content}`;
+  const mcp = join(pkgRoot, "dist", "mcp.js");
+  const args = [
+    "exec", "--json", "-m", req.config.model || "auto",
+    // Ask never changes anything: the read-only sandbox, plus OpenApply's read-only MCP tools below.
+    "--sandbox", "read-only", "--skip-git-repo-check", "-o", last,
+    // traecli inherits the Codex CLI config surface, where -c overrides a setting for this run only: the OpenApply MCP server, limited to the read tools.
+    "-c", `mcp_servers.openapply.command=${JSON.stringify(process.execPath)}`,
+    "-c", `mcp_servers.openapply.args=${JSON.stringify([mcp])}`,
+    "-c", `mcp_servers.openapply.enabled_tools=${JSON.stringify(ASK_TOOLS.map(t => t.replace(/^mcp__openapply__/, "")))}`,
+  ];
+  const child = (deps.spawn ?? nodeSpawn)(traeBin(env), args, { stdio: ["pipe", "pipe", "pipe"], env, cwd: dir });
+  const stop = () => { child.kill("SIGTERM"); };
+  req.signal?.addEventListener("abort", stop, { once: true });
+  let stderr = "";
+  child.stderr?.on("data", d => { stderr = (stderr + d).slice(-2000); });
+  const failed = new Promise<never>((_, fail) => child.once("error", fail));
+  failed.catch(() => {});
+  child.stdin?.end(`${req.system}\n\n${prompt}`);
+  try {
+    let wrote = false, error: string | undefined, sawAny = false;
+    const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+    for (;;) {
+      const next = await Promise.race([lines.next(), failed]);
+      if (next.done) break;
+      let ev: any;
+      try { ev = JSON.parse(next.value); } catch { continue; }
+      sawAny = true;
+      const item = ev?.item;
+      // `--json` streams JSONL events; an assistant message arrives whole as an item.completed agent_message.
+      const text = item?.type === "agent_message" ? item.text ?? item.message : undefined;
+      if (typeof text === "string" && text) {
+        if (wrote) yield "\n\n";
+        wrote = true;
+        yield text;
+      } else if (ev?.type === "error" && ev.message) error = String(ev.message);
+      else if (ev?.type === "turn.failed") error = String(ev.error?.message ?? "traecli reported an error");
+    }
+    if (req.signal?.aborted) return;
+    if (error) throw new Error(error);
+    // When the events carried no text, the run's final answer is in the -o file.
+    if (!wrote && existsSync(last)) {
+      const text = readFileSync(last, "utf8").trim();
+      if (text) { wrote = true; yield text; }
+    }
+    if (!wrote) throw new Error(stderr.trim() || (sawAny ? "traecli ended without an answer" : "traecli produced no output"));
+  } finally {
+    req.signal?.removeEventListener("abort", stop);
+    if (child.exitCode === null) child.kill("SIGTERM");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // anthropic (official SDK, loaded only when this provider is used)
 
 async function* anthropic(req: AskRequest): AsyncIterable<string> {
@@ -672,6 +752,7 @@ export async function* askStrategy(company: string, messages: AskMessage[], opts
 export function run(req: AskRequest, deps: AskDeps): AsyncIterable<string> {
   if (deps.stream) return deps.stream(req);
   if (req.config.provider === "claude-cli") return claudeCli(req, deps);
+  if (req.config.provider === "trae-cli") return traeCli(req, deps);
   if (req.config.provider === "anthropic") return anthropic(req);
   return openai(req);
 }

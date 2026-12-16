@@ -3,16 +3,16 @@ import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "no
 import { basename, join } from "node:path";
 import { addEvent, getApplication, getJob, kvGet, kvSet } from "./db.js";
 import { draftPrompt, whyUsPrompt } from "./draft-prompt.js";
-import { claudeBin, home, pkgRoot } from "./paths.js";
+import { agentBin, agentCli, agentModel, home, pkgRoot } from "./paths.js";
 import { loadProfile } from "./profile.js";
 import { assertOwnResume, pickResume } from "./resume-track.js";
 import { loadPack, seedCommitments, writePack } from "./tailor.js";
 import type { FillResult, FormInspection, SubmitResult } from "./types.js";
 
 /**
- * Dashboard-started background work on one job: a headless `claude -p` that drafts the pack, or an
- * in-process form fill, or the Submit press that follows the user's approval of that fill. State lives in kv
- * (`run:<jobId>`) so a reloaded dashboard still sees it. One run per job at a time.
+ * Dashboard-started background work on one job: a headless agent run (`claude -p`, or `traecli exec` when
+ * OPENAPPLY_AGENT=trae) that drafts the pack, or an in-process form fill, or the Submit press that follows the user's
+ * approval of that fill. State lives in kv (`run:<jobId>`) so a reloaded dashboard still sees it. One run per job at a time.
  */
 export type RunKind = "draft" | "whyus" | "fill" | "submit";
 export type RunState = "queued" | "running" | "done" | "failed";
@@ -31,7 +31,6 @@ export interface Run {
   result?: { filled: number; missing: string[]; warnings: string[]; screenshot?: string };
 }
 
-export const CLAUDE_BIN = claudeBin();
 export const DRAFT_TOOLS = ["get_tailoring_brief", "company_brief", "get_job", "get_profile", "save_application_pack", "draft_why_us"]
   .map(t => `mcp__openapply__${t}`);
 /** The why-us run may only read its brief and save drafts. */
@@ -102,38 +101,59 @@ function finishDraft(jobId: string, run: Run, code: number | null, err?: string)
     addEvent(jobId, "draft", `${DRAFTED_EVENT} on your ${run.track ?? "base"} resume`);
     return put(jobId, { ...run, state: "done", endedAt: ended, error: undefined });
   }
-  const error = err || (code ? `claude exited with code ${code} without saving a pack` : "The run ended without saving a pack");
+  const error = err || (code ? `the agent CLI exited with code ${code} without saving a pack` : "The run ended without saving a pack");
   addEvent(jobId, "draft", `Draft failed: ${error}`);
   return put(jobId, { ...run, state: "failed", endedAt: ended, error });
 }
 
 /**
- * Spawn a detached `claude -p` (Sonnet) that may only call `tools` on the OpenApply MCP server. Output and stderr go to
- * ~/.openapply/runs/<job>.<tag>; `settle` gets the exit code and any error claude reported.
+ * Spawn a detached agent CLI that may only call `tools` on the OpenApply MCP server: `claude -p` (Sonnet) by default,
+ * or `traecli exec` (auto model) when OPENAPPLY_AGENT=trae. Output and stderr go to ~/.openapply/runs/<job>.<tag>;
+ * `settle` gets the exit code and any error the CLI reported.
  */
-function spawnClaude(jobId: string, tag: string, prompt: string, tools: string[], deps: RunDeps,
+function spawnAgent(jobId: string, tag: string, prompt: string, tools: string[], deps: RunDeps,
   settle: (code: number | null, err?: string) => void): ChildProcess {
   const dir = join(home(), "runs");
   mkdirSync(dir, { recursive: true });
   const safe = jobId.replace(/[^a-zA-Z0-9._-]/g, "_") + tag;
   const mcpConfig = join(dir, `${safe}.mcp.json`);
-  writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { openapply: { command: "node", args: [join(pkgRoot, "dist", "mcp.js")] } } }));
-  const args = [
+  writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { openapply: { command: process.execPath, args: [join(pkgRoot, "dist", "mcp.js")] } } }));
+  const trae = agentCli() === "trae";
+  const out = openSync(join(dir, `${safe}.out.json`), "w");
+  const errFd = openSync(join(dir, `${safe}.err.log`), "w");
+  const args = trae ? [
+    "exec", "--json", "-m", agentModel(),
+    // Drafting only calls OpenApply tools; the read-only sandbox keeps everything else out.
+    "--sandbox", "read-only", "--skip-git-repo-check",
+    // traecli inherits the Codex CLI config surface, where -c adds the OpenApply MCP server, limited to these tools.
+    "-c", `mcp_servers.openapply.command=${JSON.stringify(process.execPath)}`,
+    "-c", `mcp_servers.openapply.args=${JSON.stringify([join(pkgRoot, "dist", "mcp.js")])}`,
+    "-c", `mcp_servers.openapply.enabled_tools=${JSON.stringify(tools.map(t => t.replace(/^mcp__openapply__/, "")))}`,
+  ] : [
     "-p", prompt,
-    "--model", "sonnet",
+    "--model", agentModel(),
     "--strict-mcp-config", "--mcp-config", mcpConfig,
     "--allowedTools", tools.join(","),
     "--output-format", "json",
   ];
-  const out = openSync(join(dir, `${safe}.out.json`), "w");
-  const errFd = openSync(join(dir, `${safe}.err.log`), "w");
-  const child = (deps.spawn ?? nodeSpawn)(CLAUDE_BIN, args, { detached: true, stdio: ["ignore", out, errFd], env: process.env, cwd: dir });
+  const child = (deps.spawn ?? nodeSpawn)(agentBin(), args, { detached: true, stdio: [trae ? "pipe" : "ignore", out, errFd], env: process.env, cwd: dir });
+  if (trae) child.stdin?.end(prompt); // traecli reads the prompt from stdin
   child.on("error", e => settle(null, e.message));
   child.on("exit", code => {
     let err: string | undefined;
     try {
-      const r = JSON.parse(readFileSync(join(dir, `${safe}.out.json`), "utf8"));
-      if (r?.is_error) err = String(r.result || r.subtype || "claude reported an error");
+      const text = readFileSync(join(dir, `${safe}.out.json`), "utf8");
+      if (trae) {
+        // --json writes JSONL events; the last turn.failed/error carries the reason a run gave up.
+        for (const line of text.split("\n")) {
+          let ev: any; try { ev = JSON.parse(line); } catch { continue; }
+          if (ev?.type === "turn.failed") err = String(ev.error?.message ?? "traecli reported an error");
+          else if (ev?.type === "error" && ev.message) err = String(ev.message);
+        }
+      } else {
+        const r = JSON.parse(text);
+        if (r?.is_error) err = String(r.result || r.subtype || "claude reported an error");
+      }
     } catch { /* no JSON: fall back to the exit code */ }
     settle(code, err);
   });
@@ -141,7 +161,7 @@ function spawnClaude(jobId: string, tag: string, prompt: string, tools: string[]
   return child;
 }
 
-/** Start a detached `claude -p` that writes the pack through the OpenApply MCP tools. */
+/** Start a detached agent run that writes the pack through the OpenApply MCP tools. */
 export function startDraft(jobId: string, deps: RunDeps = {}): Run {
   let run = begin(jobId, "draft");
   try {
@@ -150,7 +170,7 @@ export function startDraft(jobId: string, deps: RunDeps = {}): Run {
     if (!existsSync(pick.pdf)) throw new Error(`Resume PDF for the ${pick.track} track not found: ${pick.pdf}`);
     run = { ...run, track: pick.track, pdf: pick.pdf };
     const r = run;
-    const child = spawnClaude(jobId, "", draftPrompt(jobId, pick.pdf, pick.track, pick.reason, userName()), DRAFT_TOOLS, deps, (code, err) => finishDraft(jobId, r, code, err));
+    const child = spawnAgent(jobId, "", draftPrompt(jobId, pick.pdf, pick.track, pick.reason, userName()), DRAFT_TOOLS, deps, (code, err) => finishDraft(jobId, r, code, err));
     return put(jobId, { ...run, state: "running", pid: child.pid });
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
@@ -168,13 +188,13 @@ function finishWhyUs(jobId: string, run: Run, code: number | null, err?: string)
   const ended = new Date().toISOString();
   const fresh = Object.values(loadPack(jobId)?.drafted ?? {}).some(d => d.at >= run.startedAt);
   if (fresh) return put(jobId, { ...run, state: "done", endedAt: ended, error: undefined });
-  const error = err || (code ? `claude exited with code ${code} without saving a draft` : "The run ended without saving a draft");
+  const error = err || (code ? `the agent CLI exited with code ${code} without saving a draft` : "The run ended without saving a draft");
   addEvent(jobId, "draft", `Why-us draft failed: ${error}`);
   return put(jobId, { ...run, state: "failed", endedAt: ended, error });
 }
 
 /**
- * Draft the pack's why-us answers (or just `question`) with a detached `claude -p` that may only call draft_why_us.
+ * Draft the pack's why-us answers (or just `question`) with a detached agent run that may only call draft_why_us.
  * The drafts land as answers awaiting the user's review; nothing is filled or sent.
  */
 export function startWhyUs(jobId: string, question?: string, deps: RunDeps = {}): Run {
@@ -185,7 +205,7 @@ export function startWhyUs(jobId: string, question?: string, deps: RunDeps = {})
   if (question !== undefined && !Object.hasOwn(pack.answers, question)) throw new Error(`Not a question in this pack: ${question}`);
   const run = begin(jobId, "whyus");
   try {
-    const child = spawnClaude(jobId, ".whyus", whyUsPrompt(jobId, question, userName()), WHYUS_TOOLS, deps, (code, err) => finishWhyUs(jobId, run, code, err));
+    const child = spawnAgent(jobId, ".whyus", whyUsPrompt(jobId, question, userName()), WHYUS_TOOLS, deps, (code, err) => finishWhyUs(jobId, run, code, err));
     return put(jobId, { ...run, state: "running", pid: child.pid });
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
