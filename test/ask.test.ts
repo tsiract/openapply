@@ -11,7 +11,8 @@ import "./offline.js";
 const home = mkdtempSync(join(tmpdir(), "oa-ask-"));
 process.env.OPENAPPLY_HOME = home;
 const db = await import("../src/db.js");
-const { ask, askConfig, askContext, askStatus, validateMessages, run, terseMode, ASK_TOOLS } = await import("../src/ask.js");
+const { ask, askConfig, askContext, askStatus, validateMessages, validateThread, run, terseMode, ASK_TOOLS,
+  loadAskThread, saveAskThread, clearAskThread, compactMessages, estimateTokens, threadTokens, compactAt, askTimeoutMs, toolStatus } = await import("../src/ask.js");
 const { saveProfile, saveResume } = await import("../src/profile.js");
 const { startServer } = await import("../src/server/http.js");
 
@@ -671,4 +672,188 @@ test("nudges and outreach ask a question the person can answer in a reply, not f
   const due = o.dueFollowUps({ readOnly: true }).find(d => d.id === s.id)!;
   assert.match(due.suggestion, /answer in a reply/);
   assert.doesNotMatch(due.suggestion, /15/);
+});
+
+test("usage and tool-call status reach the panel: every provider raises them through onEvent", async () => {
+  // claude-cli: a tool_use block start becomes a status line, the result event's usage becomes the token counts
+  {
+    const script = `const out=o=>console.log(JSON.stringify(o));
+out({type:"stream_event",event:{type:"content_block_start",content_block:{type:"tool_use",name:"mcp__openapply__get_job"}}});
+out({type:"stream_event",event:{type:"content_block_delta",delta:{type:"text_delta",text:"Lead with Globex."}}});
+out({type:"result",usage:{input_tokens:10,cache_read_input_tokens:5,cache_creation_input_tokens:2,output_tokens:20}});`;
+    const deps = { hasClaude: () => true, env: {}, spawn: (_c: string, _a: string[], o: object) => spawn(process.execPath, ["-e", script], o) };
+    const events: any[] = [];
+    assert.equal(await collect(ask(ID, Q, { onEvent: e => events.push(e) }, deps)), "Lead with Globex.");
+    assert.deepEqual(events.find(e => e.status), { status: "Reading the job posting…" });
+    assert.deepEqual(events.find(e => e.usage)?.usage, { provider: "claude-cli", input: 17, output: 20, total: 37, cached: 5 });
+  }
+  // trae-cli: an mcp_tool_call start is a status line, turn.completed carries the usage
+  {
+    const script = `const out=o=>console.log(JSON.stringify(o));
+out({type:"item.started",item:{type:"mcp_tool_call",tool:"search_jobs"}});
+out({type:"item.completed",item:{type:"agent_message",text:"Lead with Globex."}});
+out({type:"turn.completed",usage:{input_tokens:8,cached_input_tokens:4,output_tokens:9}});`;
+    const deps = { hasTrae: () => true, env: { OPENAPPLY_AGENT: "trae" }, spawn: (_c: string, _a: string[], o: object) => spawn(process.execPath, ["-e", script], o) };
+    const events: any[] = [];
+    assert.equal(await collect(ask(ID, Q, { onEvent: e => events.push(e) }, deps)), "Lead with Globex.");
+    assert.deepEqual(events.find(e => e.status), { status: "Searching your roles…" });
+    assert.deepEqual(events.find(e => e.usage)?.usage, { provider: "trae-cli", input: 12, output: 9, total: 21, cached: 4 });
+  }
+  // openai: include_usage asks for a final usage chunk; its totals become the token counts
+  {
+    const sse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "Lead " } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "with Globex." } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, prompt_tokens_details: { cached_tokens: 3 } } })}\n\n`,
+      "data: [DONE]\n\n",
+    ].join("");
+    const srv = await fake(() => ({ type: "text/event-stream", body: sse }));
+    const env = { OPENAPPLY_ASK_PROVIDER: "openai", OPENAI_API_KEY: "k", OPENAI_BASE_URL: `${srv.url}/v1`, OPENAPPLY_ASK_MODEL: "m" };
+    const events: any[] = [];
+    assert.equal(await collect(ask(ID, Q, { onEvent: e => events.push(e) }, { env })), "Lead with Globex.");
+    assert.equal(srv.seen[0].body.stream_options.include_usage, true);
+    assert.deepEqual(events.find(e => e.usage)?.usage, { provider: "openai", input: 11, output: 7, total: 18, cached: 3 });
+  }
+  // anthropic: the final message carries the usage
+  {
+    const ev = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const sse = ev("message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } })
+      + ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } })
+      + ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "Lead with Globex." } })
+      + ev("content_block_stop", { index: 0 })
+      + ev("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } })
+      + ev("message_stop", {});
+    const srv = await fake(() => ({ type: "text/event-stream", body: sse }));
+    const env = { OPENAPPLY_ASK_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "sk-ant-test", ANTHROPIC_BASE_URL: srv.url };
+    const events: any[] = [];
+    assert.equal(await collect(ask(ID, Q, { onEvent: e => events.push(e) }, { env })), "Lead with Globex.");
+    const u = events.find(e => e.usage)?.usage;
+    assert.equal(u.provider, "anthropic");
+    assert.equal(u.input, 1);
+    assert.equal(u.output, 5);
+    assert.equal(u.total, 6);
+  }
+});
+
+test("compact folds a long thread's older turns to a summary and keeps the recent turns; env tunes the threshold and the CLI timeout", async () => {
+  // the rough token count and its env knobs
+  assert.equal(estimateTokens("abcd"), 1);
+  assert.equal(estimateTokens("abcde"), 2);
+  assert.equal(threadTokens([{ role: "user", content: "abcd" }, { role: "assistant", content: "efgh" }]), 2);
+  assert.equal(compactAt({}), 60_000);
+  assert.equal(compactAt({ OPENAPPLY_COMPACT_AT: "1234" }), 1234);
+  assert.equal(compactAt({ OPENAPPLY_COMPACT_AT: "0" }), 0);
+  assert.equal(compactAt({ OPENAPPLY_COMPACT_AT: "nope" }), 60_000);
+  assert.equal(askTimeoutMs({}), 15 * 60_000);
+  assert.equal(askTimeoutMs({ OPENAPPLY_ASK_TIMEOUT_MS: "5000" }), 5000);
+  assert.equal(askTimeoutMs({ OPENAPPLY_ASK_TIMEOUT_MS: "-1" }), 15 * 60_000);
+  assert.equal(askTimeoutMs({ OPENAPPLY_ASK_TIMEOUT_MS: "abc" }), 15 * 60_000);
+  // tool names become a plain status line
+  assert.equal(toolStatus("mcp__openapply__get_job"), "Reading the job posting…");
+  assert.equal(toolStatus("mcp__granola__search_meetings"), "Searching your meeting notes…");
+  assert.equal(toolStatus("Read"), "Reading a file…");
+  assert.equal(toolStatus("SomeNewTool"), "Using SomeNewTool…");
+  // a stored thread is just user/assistant turns; a bad one is refused
+  assert.throws(() => validateThread([]), /thread/);
+  assert.throws(() => validateThread([{ role: "system", content: "x" }]), /thread/);
+  assert.deepEqual(validateThread([{ role: "user", content: " hi " }]), [{ role: "user", content: " hi " }]);
+
+  const cfg = { provider: "claude-cli" as const };
+  let seen: any;
+  const withStream = (env: NodeJS.ProcessEnv) => ({ hasClaude: () => true, env, stream: async function* (req: any) { seen = req; yield "the summary"; } });
+  // a thread under the threshold, or with two turns, or with automatic compaction off, is left alone
+  const short = [
+    { role: "user" as const, content: "hi" },
+    { role: "assistant" as const, content: "hello" },
+    { role: "user" as const, content: "again" },
+  ];
+  assert.equal(await compactMessages(short, cfg, withStream({ OPENAPPLY_COMPACT_AT: "5000" })), short);
+  const two = short.slice(0, 2);
+  assert.equal(await compactMessages(two, cfg, withStream({ OPENAPPLY_COMPACT_AT: "1" })), two, "two turns are never compacted");
+  assert.equal(await compactMessages(short, cfg, withStream({ OPENAPPLY_COMPACT_AT: "0" })), short, "0 switches automatic compaction off");
+
+  // over the threshold with long recent turns: the older turns fold into a summary, the recent ones stay as written
+  const big = (tag: string) => `${tag} ${"x".repeat(40_000)}`;
+  const thread = [
+    { role: "user" as const, content: big("OLD-Q") },
+    { role: "assistant" as const, content: big("OLD-A") },
+    { role: "user" as const, content: big("NEW-Q") },
+    { role: "assistant" as const, content: big("NEW-A") },
+  ];
+  const out = await compactMessages(thread, cfg, withStream({ OPENAPPLY_COMPACT_AT: "100" }));
+  assert.equal(out.length, 4);
+  assert.match(out[0].content, /^Summary of our earlier conversation/);
+  assert.match(out[0].content, /the summary$/);
+  assert.match(out[1].content, /^Understood/);
+  assert.ok(out[2].content.startsWith("NEW-Q"));
+  assert.ok(out[3].content.startsWith("NEW-A"));
+  assert.ok(!JSON.stringify(out).includes("OLD-Q"), "the older turns are gone from the thread");
+  assert.match(seen.messages[0].content, /OLD-Q/);
+  assert.match(seen.messages[0].content, /OLD-A/);
+  assert.doesNotMatch(seen.messages[0].content, /NEW-Q/, "only the older turns go to the summarizer");
+  assert.match(seen.system, /compress a long question-and-answer thread/);
+
+  // a summarizer that returns nothing leaves the thread as it was
+  const empty = { hasClaude: () => true, env: { OPENAPPLY_COMPACT_AT: "100" }, stream: async function* () { /* nothing */ } };
+  assert.equal(await compactMessages(thread, cfg, empty), thread);
+});
+
+test("Ask threads are kept between visits: saved in the store and served over /api/ask/thread, and /api/ask/compact folds one", async () => {
+  // the store itself: save, load, clear
+  const turns = [{ role: "user" as const, content: "Which project first?" }, { role: "assistant" as const, content: "Lead with Globex." }];
+  assert.deepEqual(saveAskThread("direct:1", turns).messages, turns);
+  assert.deepEqual(loadAskThread("direct:1")?.messages, turns);
+  clearAskThread("direct:1");
+  assert.equal(loadAskThread("direct:1"), undefined);
+
+  const H = { "x-openapply": "1", "content-type": "application/json" };
+  let seen: any;
+  const srv = await startServer(0, { askDeps: { hasClaude: () => true, env: { OPENAPPLY_COMPACT_AT: "100" }, stream: async function* (req: any) { seen = req; yield "the summary"; } } });
+  const key = "job:acme:1";
+  const url = `${srv.url}/api/ask/thread`;
+  const at = (k: string) => `${url}?key=${encodeURIComponent(k)}`;
+  try {
+    assert.equal((await fetch(url)).status, 400, "a key is required");
+    assert.equal(((await (await fetch(at(key))).json()) as any).session, null);
+
+    const put = await fetch(url, { method: "PUT", headers: H, body: JSON.stringify({ key, messages: turns }) });
+    assert.equal(put.status, 200);
+    const saved = ((await put.json()) as any).session;
+    assert.deepEqual(saved.messages, turns);
+    assert.ok(saved.updatedAt);
+    assert.deepEqual(((await (await fetch(at(key))).json()) as any).session.messages, turns);
+    assert.equal(loadAskThread(key)?.messages.length, 2, "the server writes the store this module reads");
+
+    assert.equal((await fetch(url, { method: "PUT", headers: H, body: JSON.stringify({ key, messages: [] }) })).status, 400);
+    assert.equal((await fetch(url, { method: "PUT", headers: H, body: JSON.stringify({ messages: turns }) })).status, 400);
+    assert.equal((await fetch(url, { method: "PATCH", headers: H, body: JSON.stringify({}) })).status, 405);
+
+    assert.equal((await fetch(at(key), { method: "DELETE", headers: H })).status, 200);
+    assert.equal(((await (await fetch(at(key))).json()) as any).session, null);
+
+    // compact over HTTP: the older turns fold, the recent ones come back as written
+    const big = (tag: string) => `${tag} ${"x".repeat(40_000)}`;
+    const thread = [
+      { role: "user" as const, content: big("OLD-Q") },
+      { role: "assistant" as const, content: big("OLD-A") },
+      { role: "user" as const, content: big("NEW-Q") },
+      { role: "assistant" as const, content: big("NEW-A") },
+    ];
+    const c = await fetch(`${srv.url}/api/ask/compact`, { method: "POST", headers: H, body: JSON.stringify({ messages: thread }) });
+    assert.equal(c.status, 200);
+    const out = ((await c.json()) as any).messages;
+    assert.equal(out.length, 4);
+    assert.match(out[0].content, /^Summary of our earlier conversation/);
+    assert.ok(out[2].content.startsWith("NEW-Q"));
+    assert.ok(out[3].content.startsWith("NEW-A"));
+    assert.ok(!JSON.stringify(out).includes("OLD-Q"));
+    assert.match(seen.messages[0].content, /OLD-Q/);
+    assert.equal((await fetch(`${srv.url}/api/ask/compact`, { method: "POST", headers: H, body: JSON.stringify({ messages: [] }) })).status, 400);
+  } finally { await srv.close(); }
+
+  const off = await startServer(0, { askDeps: { hasClaude: () => false, env: {} } });
+  try {
+    const r = await fetch(`${off.url}/api/ask/compact`, { method: "POST", headers: H, body: JSON.stringify({ messages: turns }) });
+    assert.equal(r.status, 503);
+  } finally { await off.close(); }
 });

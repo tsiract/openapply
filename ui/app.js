@@ -2628,8 +2628,70 @@ const outLimit = (o) => (o && /linkedin/i.test(o.channel) ? LINKEDIN_NOTE_SOFT :
 /** The thread an Ask control or field belongs to, read off its panel. */
 const askKey = (el) => el?.closest?.(".askp")?.dataset.ask;
 function askThread(jobId) {
-  if (!S.ask.threads.has(jobId)) S.ask.threads.set(jobId, { turns: [], draft: "", focus: null, busy: false, ctl: null });
+  if (!S.ask.threads.has(jobId)) S.ask.threads.set(jobId, { turns: [], draft: "", focus: null, busy: false, ctl: null, loaded: false });
   return S.ask.threads.get(jobId);
+}
+
+/** Tokens a thread holds, by the same ~4-chars-per-token estimate the server uses for compaction. */
+const askTokens = (turns) => turns.reduce((n, m) => n + Math.ceil((m.content || "").length / 4), 0);
+/** A token count for display: 340, 1.2k, 24k. */
+const fmtTokens = (n) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+/** Bring a saved thread back into the panel: its turns from the database, once, when the panel first shows. */
+async function askRestore(key) {
+  const t = S.ask.threads.get(key);
+  if (!t || t.loaded) return;
+  t.loaded = true;
+  try {
+    const r = await fetch(`/api/ask/thread?key=${encodeURIComponent(key)}`);
+    if (!r.ok) return;
+    const { session } = await r.json();
+    const msgs = session?.messages;
+    if (!Array.isArray(msgs) || !msgs.length) return;
+    const cur = S.ask.threads.get(key);
+    if (!cur || cur.turns.length || cur.busy) return;
+    const od = isOutKey(key) ? outDraft(key) : null;
+    const out = od ? { id: od.id, limit: outLimit(od), nudge: !!od.nudgeFor, saved: new Set() } : null;
+    cur.turns = msgs.map((m) => (m.role === "assistant" ? { role: "assistant", content: m.content, state: "done", ...(out ? { out } : {}) } : { role: "user", content: m.content }));
+    askRender(key);
+  } catch { /* an older server: no saved threads */ }
+}
+/** Save a thread's turns to the database (fire and forget; a failure just means no restore next visit). */
+function askPersist(key) {
+  const t = S.ask.threads.get(key);
+  if (S.demo || !t) return;
+  const messages = t.turns.filter((m) => m.content && m.state !== "error").map(({ role, content }) => ({ role, content }));
+  if (!messages.length) return;
+  api("PUT", "/api/ask/thread", { key, messages }).catch(() => {});
+}
+/** Forget a thread on the server (the New button). */
+function askClear(key) {
+  if (S.demo) return;
+  api("DELETE", `/api/ask/thread?key=${encodeURIComponent(key)}`).catch(() => {});
+}
+/**
+ * Fold a long thread's older turns into a summary, keeping the recent turns — the standard /compact. Runs by hand from
+ * the header button, and on its own once a reply pushes the thread past the server's threshold (ask.status.compactAt).
+ */
+async function askCompact(key, auto) {
+  const t = S.ask.threads.get(key);
+  if (S.demo || !t || t.busy || t.turns.length < 2) return;
+  const messages = t.turns.filter((m) => m.content && m.state !== "error").map(({ role, content }) => ({ role, content }));
+  if (!messages.length) return;
+  t.busy = true; askRender(key);
+  try {
+    const { messages: packed } = await post("/api/ask/compact", { messages });
+    if (Array.isArray(packed) && packed.length) {
+      const od = isOutKey(key) ? outDraft(key) : null;
+      const out = od ? { id: od.id, limit: outLimit(od), nudge: !!od.nudgeFor, saved: new Set() } : null;
+      t.turns = packed.map((m) => (m.role === "assistant" ? { role: "assistant", content: m.content, state: "done", ...(out ? { out } : {}) } : { role: "user", content: m.content }));
+      askPersist(key);
+    }
+    if (!auto) toast("Compacted: the older turns are now one summary.");
+  } catch (e) {
+    if (!auto) toast(`Could not compact: ${e.message}`);
+  } finally {
+    t.busy = false; askRender(key);
+  }
 }
 
 const mdInline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
@@ -2722,7 +2784,7 @@ function askLog(t, jobId) {
       ${m.state === "streaming" && m.status && html`<p class="ask-meta ask-panel-status" role="status"><span class="ask-wait" aria-hidden="true"><i></i><i></i><i></i></span> ${m.status}</p>`}
       ${m.state === "error" && html`<p class="ask-err">${icon("warn")}<span>${m.error}</span></p>`}
       ${m.state === "stopped" && html`<p class="ask-meta">Stopped.</p>`}
-      ${m.state === "done" && html`<p class="ask-meta">${many(m) && html`<button type="button" class="btn sm" data-action="ask-use-all">Put all in their fields</button>`}<button type="button" class="linkish" data-action="ask-copy" data-i="${i}">Copy reply</button></p>`}</div>`;
+      ${m.state === "done" && html`<p class="ask-meta">${many(m) && html`<button type="button" class="btn sm" data-action="ask-use-all">Put all in their fields</button>`}<button type="button" class="linkish" data-action="ask-copy" data-i="${i}">Copy reply</button>${m.usage && html`<span class="ask-usage" title="Tokens this answer used: ${m.usage.input} in${m.usage.cached ? ` (${m.usage.cached} cached)` : ""}, ${m.usage.output} out">${fmtTokens(m.usage.total)} tokens</span>`}</p>`}</div>`;
   })}`;
 }
 
@@ -2775,6 +2837,8 @@ function askPanel(jobId, pack, card = false) {
   const title = out ? "Ask AI" : "Ask";
   if (!st.available) return html`<section class="dsec askp" ${card ? "" : raw('id="ask"')}><h3>${title}</h3><p class="ask-off">${st.reason}</p></section>`;
   const t = askThread(jobId);
+  if (!t.loaded && !t.busy) askRestore(jobId);
+  const used = t.turns.reduce((n, m) => n + (m.usage?.total || 0), 0);
   const lim = outLimit(out);
   const voice = st.voiceSamples ? ` It also sends ${plural(Math.min(st.voiceSamples, 8), "example")} of how you write, from messages and answers you edited or sent.` : "";
   const facts = st.factBank ? `, your ${st.factBank === 1 ? "fact-bank file" : `${st.factBank} fact-bank files`}` : "";
@@ -2785,7 +2849,7 @@ function askPanel(jobId, pack, card = false) {
     : `Asking sends this posting, your pack${st.about ? ", your resume and your background notes" : " and your resume"} to ${st.sendsTo}.${voice}${st.reads?.length ? ` It can also read ${st.reads.join(" and ")}.` : ""} Nothing in OpenApply is changed.`;
   const placeholder = t.turns.length ? "Ask a follow-up" : out?.nudgeFor ? `What should the nudge say?${lim ? ` Aim for about ${LINKEDIN_NOTE_TARGET} characters, ${lim} at most.` : ""}` : out ? `How should it change?${lim ? ` Drafts aim for about ${LINKEDIN_NOTE_TARGET} characters, ${lim} at most.` : ""}` : card ? "Ask about this card: who someone is, how you know them" : "Ask about this role, your answers, or what to lead with";
   return html`<section class="dsec askp ${out ? "askp-out" : ""}" ${card ? "" : raw('id="ask"')} data-ask="${jobId}">
-    <h3>${title} <span class="aside">${st.label}${st.model ? ` · ${st.model}` : ""}</span>${t.turns.length > 0 && !t.busy && html`<button type="button" class="linkish ask-new" data-action="ask-new">New conversation</button>`}${card && html`<button type="button" class="icon-btn" data-action="ask-card-close" aria-label="Close Ask">${icon("x")}</button>`}</h3>
+    <h3>${title} <span class="aside">${st.label}${st.model ? ` · ${st.model}` : ""}${used ? ` · ${fmtTokens(used)} tokens this chat` : ""}</span>${t.turns.length >= 2 && !t.busy && html`<button type="button" class="linkish ask-compact" data-action="ask-compact" title="Summarize the older turns to save room in this conversation">Compact</button>`}${t.turns.length > 0 && !t.busy && html`<button type="button" class="linkish ask-new" data-action="ask-new">New conversation</button>`}${card && html`<button type="button" class="icon-btn" data-action="ask-card-close" aria-label="Close Ask">${icon("x")}</button>`}</h3>
     <div class="ask-log" data-ask-log aria-live="polite">${askLog(t, jobId)}</div>
     ${!card && t.turns.length === 0 && html`<div class="ask-starters">${(out ? outStarters(out) : askStarters(pack)).map((x) => html`<button type="button" class="ask-chip" data-action="ask-suggest" data-ask="${x.ask}" data-q="${x.q || ""}">${x.label}</button>`)}</div>`}
     <form class="ask-form" data-ask-form>
@@ -2869,6 +2933,8 @@ async function askSend(jobId, text, focus) {
         if (m.text) { turn.content += m.text; askTick(jobId); }
         // the voice panel: a progress line while it grades and rewrites, then the reply with each version swapped for its best
         if (m.status) { turn.status = m.status; askRender(jobId); }
+        // what this answer cost, when the provider reports it, shown under the reply and added to the session total
+        if (m.usage) turn.usage = m.usage;
         if (m.final !== undefined) { Object.assign(turn, { content: m.final, panel: m.panel || [], status: null }); askRender(jobId); }
       }
     }
@@ -2879,6 +2945,11 @@ async function askSend(jobId, text, focus) {
   } finally {
     Object.assign(t, { busy: false, ctl: null });
     askRender(jobId);
+    // a finished answer is saved for the next visit; a long thread is compacted on its own, like /compact
+    if (turn.state === "done") {
+      askPersist(jobId);
+      if (S.ask.status?.compactAt && askTokens(t.turns) > S.ask.status.compactAt) askCompact(jobId, true);
+    }
   }
 }
 
@@ -2903,8 +2974,8 @@ async function askAbout(q) {
 
 /**
  * Ask on a card: opens the Ask panel inside a strategy card ("strategy:<company>") or a Ready to send message
- * ("outreach:<id>"), with a question he can edit before sending. One card panel is open at a time; the thread stays
- * until the page reloads, like a job's.
+ * ("outreach:<id>"), with a question he can edit before sending. One card panel is open at a time; the thread is kept
+ * in the database and comes back on the next visit, like a job's.
  */
 function askCard(key, prompt) {
   if (!key) return;
@@ -3560,7 +3631,8 @@ document.addEventListener("click", async (e) => {
     case "ask-about": askAbout(a.dataset.q); break;
     case "ask-unfocus": { const k = askKey(a); if (k) { askThread(k).focus = null; askRender(k, true); } break; }
     case "ask-stop": { const k = askKey(a); if (k) askThread(k).ctl?.abort(); break; }
-    case "ask-new": { const k = askKey(a); if (k) { S.ask.threads.delete(k); askRender(k, true); } break; }
+    case "ask-new": { const k = askKey(a); if (k) { S.ask.threads.delete(k); askClear(k); askRender(k, true); } break; }
+    case "ask-compact": { const k = askKey(a); if (k) askCompact(k, false); break; }
     case "ask-card": if (S.askCard === a.dataset.key && a.dataset.toggle) askCardClose(); else askCard(a.dataset.key, a.dataset.ask); break;
     case "ask-out-use": askOutUse(a); break;
     case "ask-out-fb": askOutFb(a); break;

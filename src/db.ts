@@ -505,6 +505,9 @@ export function kvGet(k: string): string | undefined {
 export function kvSet(k: string, v: string): void {
   getDb().prepare("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(k, v);
 }
+export function kvDel(k: string): void {
+  getDb().prepare("DELETE FROM kv WHERE k = ?").run(k);
+}
 /** A JSON value from kv; undefined when missing or unreadable. */
 export function kvGetJson<T>(k: string): T | undefined {
   const v = kvGet(k);

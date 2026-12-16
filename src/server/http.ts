@@ -24,7 +24,7 @@ import { appliedRows, assertNotDuplicate, DuplicateApplicationError, priorFields
 import { companyWebsite } from "../website.js";
 import { loadResume } from "../profile.js";
 import { loadStrategy } from "../strategy.js";
-import { ask, askOutreach, askStatus, panelDraft, askStrategy, validateMessages, type AskDeps, type AskMessage } from "../ask.js";
+import { ask, askConfig, askOutreach, askStatus, clearAskThread, compactMessages, loadAskThread, panelDraft, saveAskThread, askStrategy, validateMessages, validateThread, type AskDeps, type AskEvent, type AskMessage } from "../ask.js";
 import type { ApplicationStatus, Job, JobFilters } from "../types.js";
 
 export interface ServerOptions {
@@ -156,7 +156,7 @@ function learnOutreach(before: Outreach | undefined, after: Outreach, patch: { m
     recordVoice({ kind: "outreach", ref: String(before.id), about, after: after.message, how: "sent" });
   }
 }
-async function streamAsk(res: ServerResponse, deps: AskDeps | undefined, run: (signal: AbortSignal) => AsyncIterable<string | object>): Promise<void> {
+async function streamAsk(res: ServerResponse, deps: AskDeps | undefined, run: (signal: AbortSignal, onEvent: (e: AskEvent) => void) => AsyncIterable<string | object>): Promise<void> {
   const status = askStatus(deps);
   if (!status.available) throw new HttpError(503, status.reason ?? "Ask is not set up");
   const abort = new AbortController();
@@ -164,8 +164,9 @@ async function streamAsk(res: ServerResponse, deps: AskDeps | undefined, run: (s
   res.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" });
   const line = (o: object) => { res.write(JSON.stringify(o) + "\n"); };
   try {
-    // a plain string is reply text; an object is an event of its own (the voice panel's progress and its final reply)
-    for await (const ev of run(abort.signal)) line(typeof ev === "string" ? { text: ev } : ev);
+    // a plain string is reply text; an object is an event of its own (a tool-call status, a token count, the voice
+    // panel's progress and its final reply). The provider raises them through onEvent, off the text stream.
+    for await (const ev of run(abort.signal, e => line(e))) line(typeof ev === "string" ? { text: ev } : ev);
     line({ done: true });
   } catch (e) {
     if (!abort.signal.aborted) line({ error: e instanceof Error ? e.message : String(e) });
@@ -291,6 +292,39 @@ export async function startServer(
       if (method === "GET" && b === "browser" && !c) return send(res, 200, await fillBrowser());
       // Whether the Ask panel has a model to talk to, and where a question would be sent. Never the key.
       if (method === "GET" && b === "ask" && !c) return send(res, 200, askStatus(opts.askDeps));
+      // A saved Ask thread: the turns the panel keeps between visits, keyed by the client ("job:<id>", "strategy:<co>",
+      // "outreach:<id>", "nudge:<id>"). Local only. GET reads it, PUT writes it, DELETE forgets it.
+      if (b === "ask" && c === "thread") {
+        const key = q.get("key") ?? "";
+        if (method === "GET") {
+          if (!key) throw new HttpError(400, "key is required");
+          return send(res, 200, { session: loadAskThread(key) ?? null });
+        }
+        if (method === "PUT") {
+          const body = await readBody(req);
+          const k = typeof body.key === "string" ? body.key.trim() : "";
+          if (!k) throw new HttpError(400, "key is required");
+          let messages: AskMessage[];
+          try { messages = validateThread(body.messages); } catch (e) { throw new HttpError(400, (e as Error).message); }
+          return send(res, 200, { session: saveAskThread(k, messages) });
+        }
+        if (method === "DELETE") {
+          if (!key) throw new HttpError(400, "key is required");
+          clearAskThread(key);
+          return send(res, 200, { ok: true });
+        }
+        throw new HttpError(405, "Use GET, PUT or DELETE on /api/ask/thread");
+      }
+      // Fold a long thread's older turns into a summary, keeping the recent turns as written — the standard /compact.
+      // Read-only: it answers with the compacted messages, and the client stores them in the thread's place.
+      if (method === "POST" && b === "ask" && c === "compact") {
+        const body = await readBody(req);
+        let messages: AskMessage[];
+        try { messages = validateThread(body.messages); } catch (e) { throw new HttpError(400, (e as Error).message); }
+        const { config, reason } = askConfig(opts.askDeps);
+        if (!config) throw new HttpError(503, reason ?? "Ask is not set up");
+        return send(res, 200, { messages: await compactMessages(messages, config, opts.askDeps) });
+      }
       // A question about one strategy card (a lead company in strategy.json), streamed like a job's. Read-only.
       if (method === "POST" && b === "strategy" && c === "ask" && !d) {
         const body = await readBody(req);
@@ -298,7 +332,7 @@ export async function startServer(
         const messages = askMessages(body);
         const { config } = loadStrategy();
         if (!config.companies.some(x => x.company.trim().toLowerCase() === body.company.trim().toLowerCase())) throw new HttpError(404, `${body.company} is not a company in strategy.json`);
-        return streamAsk(res, opts.askDeps, signal => askStrategy(body.company, messages, { signal }, opts.askDeps));
+        return streamAsk(res, opts.askDeps, (signal, onEvent) => askStrategy(body.company, messages, { signal, onEvent }, opts.askDeps));
       }
       // Every question the user still has to answer before a saved or drafted pack can be filled, one entry per
       // question text across packs. Answers are saved through PUT /api/jobs/:id/pack, so the checks run again.
@@ -483,7 +517,7 @@ export async function startServer(
           const body = await readBody(req);
           const messages = askMessages(body);
           if (body.question !== undefined && (typeof body.question !== "string" || body.question.length > 2000)) throw new HttpError(400, "question must be a string");
-          return streamAsk(res, opts.askDeps, signal => ask(c, messages, { focusQuestion: body.question, signal }, opts.askDeps));
+          return streamAsk(res, opts.askDeps, (signal, onEvent) => ask(c, messages, { focusQuestion: body.question, signal, onEvent }, opts.askDeps));
         }
         if (method === "GET" && d === "run") return send(res, 200, { run: getRun(c) ?? null, status: getApplication(c)?.status ?? null });
         // Draft runs a background `claude -p`; fill runs the form filler in-process. Neither submits: approve does.
@@ -721,8 +755,8 @@ export async function startServer(
         if (nudge && o.status !== "sent" && o.status !== "accepted") throw new HttpError(409, `That message is ${o.status}; a nudge follows a sent message with no reply yet.`);
         if (!nudge && o.status !== "draft") throw new HttpError(409, `That message was already ${o.status}; only an unsent draft can be redrafted.`);
         // every version Ask writes goes through the voice panel (graded, rewritten toward the target) before it is final
-        const panelAsk = (await fn("voice-panel", "askOutreachPanel")) as (id: number, m: AskMessage[], o: { signal?: AbortSignal; nudge?: boolean }, d?: AskDeps) => AsyncIterable<object>;
-        return streamAsk(res, opts.askDeps, signal => panelAsk(Number(c), messages, { signal, nudge }, opts.askDeps));
+        const panelAsk = (await fn("voice-panel", "askOutreachPanel")) as (id: number, m: AskMessage[], o: { signal?: AbortSignal; nudge?: boolean; onEvent?: (e: AskEvent) => void }, d?: AskDeps) => AsyncIterable<object>;
+        return streamAsk(res, opts.askDeps, (signal, onEvent) => panelAsk(Number(c), messages, { signal, nudge, onEvent }, opts.askDeps));
       }
       // The user's verdict on a message: good, not quite (with an optional reason), or null to take it back. text: an Ask AI version
       // that is not the saved message.

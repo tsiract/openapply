@@ -802,6 +802,8 @@ textarea.letter-edit { min-height: 320px; padding: 16px 18px; font: 15px/1.6 var
 .detail-col > .held-note { margin-bottom: 14px; }
 /* Ask panel (drawer): questions about the open job */
 .askp > h3 .ask-new { margin-left: auto; font: 400 12.5px/1.3 var(--sans); }
+.askp > h3 .ask-compact { margin-left: auto; font: 400 12.5px/1.3 var(--sans); color: var(--ink-3); }
+.askp > h3 .ask-compact + .ask-new { margin-left: 0; }
 .ask-log { display: grid; gap: 14px; margin-bottom: 14px; }
 .ask-log:empty { display: none; }
 .ask-q { justify-self: end; max-width: 88%; padding: 8px 12px; border-radius: 12px 12px 3px 12px; background: var(--surface-2); border: 1px solid var(--line); font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -816,6 +818,7 @@ textarea.letter-edit { min-height: 320px; padding: 16px 18px; font: 15px/1.6 var
 .ask-a.streaming > p:last-of-type::after, .ask-a.streaming > ul:last-child > li:last-child::after { content: ""; display: inline-block; width: 6px; height: 1em; margin-left: 3px; vertical-align: -2px; border-radius: 1px; background: var(--accent); animation: askblink 1s steps(2, start) infinite; }
 .ask-meta { margin: 6px 0 0; font-size: 12.5px; color: var(--ink-3); }
 .ask-meta .linkish { font-size: 12.5px; color: var(--ink-3); }
+.ask-usage { font-size: 12.5px; color: var(--ink-3); }
 .ask-err { display: flex; gap: 7px; margin: 0; font-size: 13.5px; color: var(--danger); }
 .ask-err svg { flex: none; width: 15px; height: 15px; margin-top: 3px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ask-wait { display: inline-flex; gap: 4px; padding: 6px 0; }

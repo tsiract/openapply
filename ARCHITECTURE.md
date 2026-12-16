@@ -253,7 +253,24 @@ export async function* ask(jobId, messages, opts?, deps?): AsyncIterable<string>
   only). Such a run drops `--strict-mcp-config` so account connectors load, and switches on the CLI's tool search
   because connector tools arrive deferred; the allow-list still refuses every tool not named in it. The connector
   belongs to the user's Claude login: nothing about it is stored by OpenApply or reachable by anyone else.
-- Conversations live in the page (one per job) and are gone on reload. The server keeps nothing.
+- Conversations are kept: one Ask thread per card (key `job:<id>`, `strategy:<company>`, `outreach:<id>`, `nudge:<id>`)
+  is saved in the local database (`ask.thread.*` via `loadAskThread` / `saveAskThread` / `clearAskThread` in `ask.ts`)
+  and served over `GET`/`PUT`/`DELETE /api/ask/thread`. The dashboard restores a thread when its panel first opens and
+  writes it after each answer; the New button clears it. Nothing leaves the machine.
+- Side events, off the text stream: a provider raises progress and cost through `AskRequest.onEvent(e: AskEvent)`
+  (`{ status }` for a tool call under way, `{ usage }` for a turn's token counts), so the text channel stays plain
+  strings and every consumer that sums chunks into a reply is untouched. `http.ts` turns them into JSON lines beside
+  the text; the page shows the status while the answer streams and the token count under it. All four providers report
+  usage: `claude-cli` from the `result` event, `trae-cli` from `turn.completed`, `anthropic` from `finalMessage().usage`,
+  `openai` by asking for `stream_options.include_usage`. `claude-cli`/`trae-cli` raise a status on a tool call
+  (`toolStatus`).
+- Compaction is the standard `/compact`: past `compactAt` tokens (`OPENAPPLY_COMPACT_AT`, default 60k; `0` is off) the
+  older turns are folded into one summary and the recent turns (about `KEEP_TOKENS`, 15k) are kept verbatim
+  (`compactMessages`, `POST /api/ask/compact`). The page compacts on its own when the thread grows past the threshold,
+  and the Compact button does it by hand. A failed or empty summary leaves the thread as it was.
+- Safeguards: a local CLI run is stopped after `askTimeoutMs` (`OPENAPPLY_ASK_TIMEOUT_MS`, default 15 minutes) so a hung
+  `claude`/`traecli` never holds the panel, and `trae-cli`'s `-o` scratch file is removed when the run ends. The API
+  providers cap their own output (`max_tokens`).
 - Asking sends the context to the provider. The panel says which one before the first question.
 
 ### History import/export + duplicate guard

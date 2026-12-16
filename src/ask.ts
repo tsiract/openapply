@@ -1,11 +1,11 @@
 import { cachedFormQuestions } from "./questions.js";
 import { MATCH_MIN, similarity } from "./apply/fieldmap.js";
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { getApplication, getJob } from "./db.js";
+import { getApplication, getJob, kvDel, kvGetJson, kvSetJson } from "./db.js";
 import { reviewAnswers } from "./review.js";
 import { voiceCheck } from "./truth.js";
 import { voiceFix } from "./voice-guide.js";
@@ -35,6 +35,15 @@ export type AskProviderName = "claude-cli" | "trae-cli" | "anthropic" | "openai"
 /** Terse-output skill appended to the Ask system prompt: off (default), "terse" (tight prose) or "caveman" (telegraphic). */
 export type TerseMode = "off" | "terse" | "caveman";
 export interface AskMessage { role: "user" | "assistant"; content: string }
+/** What one answer cost, when the provider reports it (local CLIs and both APIs). Session totals are summed downstream. */
+export interface AskUsage { provider: AskProviderName; input: number; output: number; total: number; cached?: number }
+/**
+ * A side event a provider raises while it works, delivered through AskRequest.onEvent rather than the text stream so
+ * every consumer that sums chunks into a reply keeps seeing plain strings:
+ *   status  a one-line progress note (a tool call under way), shown while the answer streams and then replaced;
+ *   usage   the token counts for this answer, shown under the reply and added to the session's running total.
+ */
+export interface AskEvent { status?: string; usage?: AskUsage }
 export interface AskConfig {
   provider?: AskProviderName; model?: string; apiKey?: string; baseUrl?: string;
   /** Claude account connectors the claude-cli provider may read from, by name: "granola". Off unless listed. */
@@ -92,6 +101,8 @@ export interface AskStatus {
   research?: ResearchSource;
   /** The terse-output skill in force on the panel, when one is on. */
   terse?: TerseMode;
+  /** The token count at which a thread is compacted on its own; 0 when automatic compaction is off. */
+  compactAt?: number;
 }
 export interface AskDeps {
   spawn?: (cmd: string, args: string[], opts: object) => ChildProcess;
@@ -114,6 +125,8 @@ export interface AskRequest {
   readDirs?: string[];
   /** Let the claude-cli provider search the web (company research only). */
   webSearch?: boolean;
+  /** Side events (a tool-call status, an answer's token usage), raised while the answer streams. Never replaces the text. */
+  onEvent?: (e: AskEvent) => void;
 }
 
 const PROVIDERS: AskProviderName[] = ["claude-cli", "trae-cli", "anthropic", "openai"];
@@ -158,6 +171,119 @@ export function terseMode(value: unknown): TerseMode {
 
 /** The terse-output skill to append to the system prompt, or undefined when off. */
 export const terseSkill = (mode: TerseMode | undefined): string | undefined => mode && mode !== "off" ? TERSE_SKILL[mode] : undefined;
+
+// ---------------------------------------------------------------------------
+// safeguards: a local CLI answer is bounded in time, and its temp files are cleaned up
+
+/**
+ * How long one local CLI answer may run before it is stopped: OPENAPPLY_ASK_TIMEOUT_MS, default 15 minutes. The API
+ * providers cap their own output (max_tokens), but the `claude`/`traecli` child processes do not, so a hung or
+ * runaway run is killed rather than left holding the panel forever.
+ */
+export const askTimeoutMs = (env: NodeJS.ProcessEnv = process.env): number => {
+  const ms = Number(env.OPENAPPLY_ASK_TIMEOUT_MS);
+  return Number.isFinite(ms) && ms > 0 ? ms : 15 * 60_000;
+};
+
+/** A friendly one-line note for a tool the model is calling, shown as the Ask panel's status line while it works. */
+export function toolStatus(name: string): string {
+  const bare = String(name).replace(/^mcp__openapply__/, "").replace(/^mcp__[a-zA-Z_]+?__/, "");
+  const known: Record<string, string> = {
+    get_job: "Reading the job posting", get_application_pack: "Reading your pack", search_jobs: "Searching your roles",
+    list_applications: "Checking your applications", pipeline_summary: "Checking your pipeline",
+    company_brief: "Reading notes on the company", list_outreach: "Checking your outreach",
+    Read: "Reading a file", Glob: "Listing your files", Grep: "Searching your files", WebSearch: "Searching the web",
+    ToolSearch: "Loading tools", search_meetings: "Searching your meeting notes", get_meetings: "Reading your meeting notes",
+    query_granola_meetings: "Searching your meeting notes", get_meeting_transcript: "Reading a meeting transcript",
+    search_transcripts: "Searching your transcripts", list_meeting_folders: "Listing your meeting folders",
+  };
+  return `${known[bare] ?? `Using ${bare}`}…`;
+}
+
+// ---------------------------------------------------------------------------
+// compaction: one session's older turns folded into a summary, the recent turns kept as written
+
+/**
+ * A rough token count for a string, the usual ~4 characters per token for English prose. Only used to decide when a
+ * thread is worth compacting and how much of it to keep, so it never has to be exact.
+ */
+export const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
+
+/** The tokens a thread holds, by the same rough count. */
+export const threadTokens = (messages: AskMessage[]): number => messages.reduce((n, m) => n + estimateTokens(m.content), 0);
+
+/** Recent turns kept verbatim beside the summary; the mainstream CLIs settle on about this much (~15k tokens). */
+export const KEEP_TOKENS = 15_000;
+
+/**
+ * How many tokens a thread may reach before it is compacted on its own: OPENAPPLY_COMPACT_AT, default 60k. Set it to 0
+ * to switch automatic compaction off (the Compact button still works by hand).
+ */
+export const compactAt = (env: NodeJS.ProcessEnv = process.env): number => {
+  const n = Number(env.OPENAPPLY_COMPACT_AT);
+  return Number.isFinite(n) && n >= 0 ? n : 60_000;
+};
+
+/** The most of an older thread handed to the summarizer, so a very long thread never overruns the model. */
+const COMPACT_SOURCE_CHARS = 400_000;
+
+const COMPACT_SYSTEM = `You compress a long question-and-answer thread into one dense briefing, so the assistant can carry on without the full history. Keep every decision, preference, name, number and constraint that was settled, and anything the user asked the assistant to remember. Drop pleasantries, repetition and anything already superseded. Write plain prose in the user's own terms, no headings and no new questions. Answer with the briefing alone.`;
+
+/**
+ * Fold a long thread's older turns into one summary and keep the recent turns verbatim — the standard /compact:
+ * everything past the last ~15k tokens of turns becomes a short briefing, then the recent turns follow. A thread under
+ * the threshold is returned untouched, and a failed summary leaves the thread alone too.
+ */
+export async function compactMessages(messages: AskMessage[], config: AskRequest["config"], deps: AskDeps = {}): Promise<AskMessage[]> {
+  const at = compactAt(deps.env ?? process.env);
+  if (!at || threadTokens(messages) <= at || messages.length <= 2) return messages;
+  // Walk back from the newest turn, keeping turns until ~KEEP_TOKENS, and land the cut on a user turn to keep alternation.
+  let keep = 0, cut = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const t = estimateTokens(messages[i].content);
+    if (keep && keep + t > KEEP_TOKENS) break;
+    keep += t; cut = i;
+  }
+  if (cut > 0 && messages[cut].role !== "user") cut -= 1;
+  if (cut <= 0) return messages;
+  let older = messages.slice(0, cut).map(m => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n\n");
+  if (older.length > COMPACT_SOURCE_CHARS) older = older.slice(-COMPACT_SOURCE_CHARS);
+  let summary = "";
+  for await (const chunk of run({ config, system: COMPACT_SYSTEM, context: "", messages: [{ role: "user", content: `Conversation so far:\n\n${older}` }] }, deps)) summary += chunk;
+  summary = summary.trim();
+  if (!summary) return messages;
+  return [
+    { role: "user", content: `Summary of our earlier conversation (the full history was folded to save room):\n\n${summary}` },
+    { role: "assistant", content: "Understood — I have that context and we can continue." },
+    ...messages.slice(cut),
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// one Ask thread per job, card or outreach row, kept between visits
+
+/** A saved Ask thread: its turns and when it last changed. Kept in the local database, never sent anywhere. */
+export interface AskSession { messages: AskMessage[]; updatedAt: string }
+
+const THREAD_KEY = "ask.thread.";
+
+/** The saved turns for one thread key ("job:<id>", "strategy:<company>", "outreach:<id>", "nudge:<id>"). */
+export function loadAskThread(key: string): AskSession | undefined {
+  const s = kvGetJson<AskSession>(THREAD_KEY + key);
+  return s && Array.isArray(s.messages) ? s : undefined;
+}
+
+/** Save a thread's turns (a new turn, an edit or a compaction), stamping the time. */
+export function saveAskThread(key: string, messages: AskMessage[]): AskSession {
+  const session: AskSession = { messages, updatedAt: new Date().toISOString() };
+  kvSetJson(THREAD_KEY + key, session);
+  return session;
+}
+
+/** Forget a thread (the New button clears it; a job leaving the board clears its thread with it). */
+export function clearAskThread(key: string): void {
+  kvDel(THREAD_KEY + key);
+}
 
 /** ~/.openapply/about.md: what the user wants every answer to know about them. Plain text, theirs to write. */
 export function aboutUser(): string | undefined {
@@ -244,7 +370,7 @@ export function askStatus(deps: AskDeps = {}): AskStatus {
   const fb = fileConfig().factBank;
   const facts = fb === undefined ? 0 : Array.isArray(fb) ? fb.length : 1;
   const { source: research } = researchSource(researchSettings(fileConfig() as Record<string, unknown>, deps.env ?? process.env), provider === "claude-cli");
-  const extra = { ...(voice ? { voiceSamples: voice } : {}), ...(facts ? { factBank: facts } : {}), ...(research ? { research } : {}), ...(config.terse ? { terse: config.terse } : {}) };
+  const extra = { ...(voice ? { voiceSamples: voice } : {}), ...(facts ? { factBank: facts } : {}), ...(research ? { research } : {}), ...(config.terse ? { terse: config.terse } : {}), compactAt: compactAt(deps.env ?? process.env) };
   if (provider === "claude-cli") {
     const reads = connectorsOf(config).map(c => c.reads);
     return { available: true, provider, model, label: "Claude Code", sendsTo: "Anthropic, through your Claude login", about, ...(reads.length ? { reads } : {}), ...extra };
@@ -549,13 +675,13 @@ export function outreachDraftNotes(text: string, limit: number | undefined): str
 }
 
 /** Redraft one unsent outreach message, as text chunks. Writes nothing; the user saves a version themselves. */
-export async function* askOutreach(id: number, messages: AskMessage[], opts: { signal?: AbortSignal; nudge?: boolean; notes?: boolean } = {}, deps: AskDeps = {}): AsyncIterable<string> {
+export async function* askOutreach(id: number, messages: AskMessage[], opts: { signal?: AbortSignal; nudge?: boolean; notes?: boolean; onEvent?: (e: AskEvent) => void } = {}, deps: AskDeps = {}): AsyncIterable<string> {
   const { config, reason } = askConfig(deps);
   if (!config) throw new Error(reason);
   const { context: base, limit, company } = await askOutreachContext(id, { ...fileConfig(), ...config }, !!opts.nudge);
   const context = base + researchBlock(await outreachResearch(id, company, deps, opts.signal));
   let reply = "";
-  for await (const chunk of run({ config, system: opts.nudge ? NUDGE_ASK_SYSTEM : OUTREACH_ASK_SYSTEM, context, messages, signal: opts.signal }, deps)) {
+  for await (const chunk of run({ config, system: opts.nudge ? NUDGE_ASK_SYSTEM : OUTREACH_ASK_SYSTEM, context, messages, signal: opts.signal, onEvent: opts.onEvent }, deps)) {
     reply += chunk;
     yield chunk;
   }
@@ -602,26 +728,40 @@ async function* claudeCli(req: AskRequest, deps: AskDeps): AsyncIterable<string>
   child.stdin?.end(prompt);
   try {
     let wrote = false, error: string | undefined, sawResult = false;
-    const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
-    for (;;) {
-      const next = await Promise.race([lines.next(), failed]);
-      if (next.done) break;
-      let ev: any;
-      try { ev = JSON.parse(next.value); } catch { continue; }
-      const e = ev?.event;
-      if (ev?.type === "stream_event" && e?.type === "content_block_delta" && e.delta?.type === "text_delta" && e.delta.text) {
-        wrote = true;
-        yield e.delta.text;
-      } else if (ev?.type === "stream_event" && e?.type === "content_block_start" && e.content_block?.type === "text" && wrote) {
-        yield "\n\n"; // a new text block after a tool call
-      } else if (ev?.type === "result") {
-        sawResult = true;
-        if (ev.is_error) error = String(ev.result || ev.subtype || "claude reported an error");
+    // A runaway or hung run is stopped rather than left to hold the panel; the API providers cap their own output.
+    const guard = setTimeout(() => { error = `claude ran longer than ${Math.round(askTimeoutMs(env) / 1000)}s and was stopped`; stop(); }, askTimeoutMs(env));
+    try {
+      const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await Promise.race([lines.next(), failed]);
+        if (next.done) break;
+        let ev: any;
+        try { ev = JSON.parse(next.value); } catch { continue; }
+        const e = ev?.event;
+        if (ev?.type === "stream_event" && e?.type === "content_block_delta" && e.delta?.type === "text_delta" && e.delta.text) {
+          wrote = true;
+          yield e.delta.text;
+        } else if (ev?.type === "stream_event" && e?.type === "content_block_start" && e.content_block?.type === "tool_use") {
+          // The model is calling a tool (an OpenApply read tool, a file read, or a connector): say what, while it runs.
+          req.onEvent?.({ status: toolStatus(String(e.content_block.name ?? "tool")) });
+        } else if (ev?.type === "stream_event" && e?.type === "content_block_start" && e.content_block?.type === "text" && wrote) {
+          yield "\n\n"; // a new text block after a tool call
+        } else if (ev?.type === "result") {
+          sawResult = true;
+          if (ev.is_error) error = String(ev.result || ev.subtype || "claude reported an error");
+          // The result event carries the turn's token counts, cache reads included.
+          const u = ev.usage;
+          if (u && typeof u.input_tokens === "number") {
+            const input = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+            const output = u.output_tokens ?? 0;
+            req.onEvent?.({ usage: { provider: "claude-cli", input, output, total: input + output, ...(u.cache_read_input_tokens ? { cached: u.cache_read_input_tokens } : {}) } });
+          }
+        }
       }
-    }
-    if (req.signal?.aborted) return;
-    if (error) throw new Error(error);
-    if (!sawResult && !wrote) throw new Error(stderr.trim() || "claude ended without an answer");
+      if (req.signal?.aborted) return;
+      if (error) throw new Error(error);
+      if (!sawResult && !wrote) throw new Error(stderr.trim() || "claude ended without an answer");
+    } finally { clearTimeout(guard); }
   } finally {
     req.signal?.removeEventListener("abort", stop);
     if (child.exitCode === null) child.kill("SIGTERM");
@@ -660,34 +800,48 @@ async function* traeCli(req: AskRequest, deps: AskDeps): AsyncIterable<string> {
   child.stdin?.end(`${req.system}\n\n${prompt}`);
   try {
     let wrote = false, error: string | undefined, sawAny = false;
-    const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
-    for (;;) {
-      const next = await Promise.race([lines.next(), failed]);
-      if (next.done) break;
-      let ev: any;
-      try { ev = JSON.parse(next.value); } catch { continue; }
-      sawAny = true;
-      const item = ev?.item;
-      // `--json` streams JSONL events; an assistant message arrives whole as an item.completed agent_message.
-      const text = item?.type === "agent_message" ? item.text ?? item.message : undefined;
-      if (typeof text === "string" && text) {
-        if (wrote) yield "\n\n";
-        wrote = true;
-        yield text;
-      } else if (ev?.type === "error" && ev.message) error = String(ev.message);
-      else if (ev?.type === "turn.failed") error = String(ev.error?.message ?? "traecli reported an error");
-    }
-    if (req.signal?.aborted) return;
-    if (error) throw new Error(error);
-    // When the events carried no text, the run's final answer is in the -o file.
-    if (!wrote && existsSync(last)) {
-      const text = readFileSync(last, "utf8").trim();
-      if (text) { wrote = true; yield text; }
-    }
-    if (!wrote) throw new Error(stderr.trim() || (sawAny ? "traecli ended without an answer" : "traecli produced no output"));
+    // A runaway or hung run is stopped rather than left to hold the panel; the API providers cap their own output.
+    const guard = setTimeout(() => { error = `traecli ran longer than ${Math.round(askTimeoutMs(env) / 1000)}s and was stopped`; stop(); }, askTimeoutMs(env));
+    try {
+      const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await Promise.race([lines.next(), failed]);
+        if (next.done) break;
+        let ev: any;
+        try { ev = JSON.parse(next.value); } catch { continue; }
+        sawAny = true;
+        const item = ev?.item;
+        // `--json` streams JSONL events; an assistant message arrives whole as an item.completed agent_message.
+        const text = item?.type === "agent_message" ? item.text ?? item.message : undefined;
+        if (typeof text === "string" && text) {
+          if (wrote) yield "\n\n";
+          wrote = true;
+          yield text;
+        } else if (ev?.type === "item.started" && item?.type === "mcp_tool_call") {
+          // The model is calling an OpenApply read tool (or another MCP tool): say which, while it runs.
+          req.onEvent?.({ status: toolStatus(String(item.tool ?? item.name ?? "tool")) });
+        } else if (ev?.type === "turn.completed" && ev.usage) {
+          // The turn's token counts ride on turn.completed when traecli reports them.
+          const u = ev.usage;
+          const input = Number(u.input_tokens ?? 0) + Number(u.cached_input_tokens ?? 0);
+          const output = Number(u.output_tokens ?? 0);
+          if (input || output) req.onEvent?.({ usage: { provider: "trae-cli", input, output, total: input + output, ...(u.cached_input_tokens ? { cached: Number(u.cached_input_tokens) } : {}) } });
+        } else if (ev?.type === "error" && ev.message) error = String(ev.message);
+        else if (ev?.type === "turn.failed") error = String(ev.error?.message ?? "traecli reported an error");
+      }
+      if (req.signal?.aborted) return;
+      if (error) throw new Error(error);
+      // When the events carried no text, the run's final answer is in the -o file.
+      if (!wrote && existsSync(last)) {
+        const text = readFileSync(last, "utf8").trim();
+        if (text) { wrote = true; yield text; }
+      }
+      if (!wrote) throw new Error(stderr.trim() || (sawAny ? "traecli ended without an answer" : "traecli produced no output"));
+    } finally { clearTimeout(guard); }
   } finally {
     req.signal?.removeEventListener("abort", stop);
     if (child.exitCode === null) child.kill("SIGTERM");
+    rmSync(last, { force: true }); // the `-o` scratch file is not left behind
   }
 }
 
@@ -711,6 +865,13 @@ async function* anthropic(req: AskRequest): AsyncIterable<string> {
     if (event.type === "content_block_delta" && event.delta.type === "text_delta") yield event.delta.text;
   }
   const final = await stream.finalMessage();
+  // The final message carries the turn's token counts, cache reads included.
+  const u = final.usage;
+  if (u && typeof u.input_tokens === "number") {
+    const input = u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+    const output = u.output_tokens ?? 0;
+    req.onEvent?.({ usage: { provider: "anthropic", input, output, total: input + output, ...(u.cache_read_input_tokens ? { cached: u.cache_read_input_tokens } : {}) } });
+  }
   if (final.stop_reason === "refusal") yield "\n\n(The model declined to answer this one.)";
   if (final.stop_reason === "max_tokens") yield "\n\n(Cut off at the length limit.)";
 }
@@ -724,7 +885,7 @@ async function* openai(req: AskRequest): AsyncIterable<string> {
     method: "POST",
     signal: req.signal,
     headers: { "content-type": "application/json", authorization: `Bearer ${req.config.apiKey}` },
-    body: JSON.stringify({ model: req.config.model, stream: true, messages: [{ role: "system", content: req.system }, ...withContext(req.context, req.messages)] }),
+    body: JSON.stringify({ model: req.config.model, stream: true, stream_options: { include_usage: true }, messages: [{ role: "system", content: req.system }, ...withContext(req.context, req.messages)] }),
   });
   if (!res.ok || !res.body) {
     let detail = "";
@@ -743,8 +904,15 @@ async function* openai(req: AskRequest): AsyncIterable<string> {
       const data = line.slice(5).trim();
       if (data === "[DONE]") return;
       try {
-        const text = JSON.parse(data)?.choices?.[0]?.delta?.content;
+        const json = JSON.parse(data);
+        const text = json?.choices?.[0]?.delta?.content;
         if (typeof text === "string" && text) yield text;
+        // include_usage puts a final chunk with the turn's totals on the wire, just before [DONE].
+        const u = json?.usage;
+        if (u && typeof u.total_tokens === "number") {
+          const cached = u.prompt_tokens_details?.cached_tokens;
+          req.onEvent?.({ usage: { provider: "openai", input: u.prompt_tokens ?? 0, output: u.completion_tokens ?? 0, total: u.total_tokens, ...(cached ? { cached } : {}) } });
+        }
       } catch { /* keep-alive or partial line */ }
     }
   }
@@ -760,19 +928,30 @@ export function validateMessages(v: unknown): AskMessage[] {
   return (v as AskMessage[]).map(m => ({ role: m.role, content: m.content }));
 }
 
+/**
+ * A stored thread transcript: user and assistant turns, newest last. Looser than validateMessages because a saved
+ * thread may end on the assistant's reply (and it is what /compact folds), so only the shape is checked, not the ends.
+ */
+export function validateThread(v: unknown): AskMessage[] {
+  const ok = Array.isArray(v) && v.length > 0 && v.length <= 200
+    && v.every(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim() && m.content.length <= 60_000);
+  if (!ok) throw new Error("A thread must be a list of user and assistant turns");
+  return (v as AskMessage[]).map(m => ({ role: m.role, content: m.content }));
+}
+
 /** Answer the last user turn about `jobId`, as text chunks. Throws when no provider is set up. */
-export async function* ask(jobId: string, messages: AskMessage[], opts: { focusQuestion?: string; signal?: AbortSignal } = {}, deps: AskDeps = {}): AsyncIterable<string> {
+export async function* ask(jobId: string, messages: AskMessage[], opts: { focusQuestion?: string; signal?: AbortSignal; onEvent?: (e: AskEvent) => void } = {}, deps: AskDeps = {}): AsyncIterable<string> {
   const { config, reason } = askConfig(deps);
   if (!config) throw new Error(reason);
-  yield* run({ config, system: ASK_SYSTEM, context: await askContext(jobId, opts.focusQuestion), messages, signal: opts.signal }, deps);
+  yield* run({ config, system: ASK_SYSTEM, context: await askContext(jobId, opts.focusQuestion), messages, signal: opts.signal, onEvent: opts.onEvent }, deps);
 }
 
 /** Answer the last user turn about one strategy card (the plan's lead company), as text chunks. Writes nothing. */
-export async function* askStrategy(company: string, messages: AskMessage[], opts: { signal?: AbortSignal } = {}, deps: AskDeps = {}): AsyncIterable<string> {
+export async function* askStrategy(company: string, messages: AskMessage[], opts: { signal?: AbortSignal; onEvent?: (e: AskEvent) => void } = {}, deps: AskDeps = {}): AsyncIterable<string> {
   const { config, reason } = askConfig(deps);
   if (!config) throw new Error(reason);
   const { context, readDirs, card, texts, looked } = strategyCard(company);
-  yield* run({ config, system: STRATEGY_ASK_SYSTEM, context, messages, signal: opts.signal, readDirs }, deps);
+  yield* run({ config, system: STRATEGY_ASK_SYSTEM, context, messages, signal: opts.signal, readDirs, onEvent: opts.onEvent }, deps);
   if (opts.signal?.aborted) return;
   const missing = unknownNames(messages.at(-1)!.content, card, texts);
   // One last line, so the user knows which file to add the facts to.
