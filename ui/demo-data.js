@@ -529,6 +529,30 @@ export function createDemo() {
     return S.apps[jobId];
   };
   const err = (status, message, data) => { const e = new Error(message); e.status = status; e.data = data; throw e; };
+  /** A stand-in for the Mac's browser screenshot (GET /api/captchas/:id/challenge). The demo has no real browser,
+   *  so it draws an SVG picture of a challenge the user taps. It never reads or answers the challenge for them. */
+  function demoChallenge(c) {
+    const isText = c.kind !== "recaptcha";
+    const w = 412, h = 720;
+    const cells = ["#7c9ec9", "#c9a87c", "#8fbc8f", "#c98f8f", "#9b8fc9", "#c9c18f", "#8fc9c1", "#c99e8f", "#a8c98f"];
+    const grid = cells.map((fill, i) => `<rect x="${20 + (i % 3) * 124}" y="${190 + Math.floor(i / 3) * 124}" width="120" height="120" rx="8" fill="${fill}"/>`).join("");
+    const body = isText
+      ? `<text x="206" y="300" text-anchor="middle" font-family="monospace" font-size="34" fill="#2a2a2a" transform="skewX(-8)">Gra7f Yx2</text>`
+      : grid;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`
+      + `<rect width="${w}" height="${h}" fill="#ffffff"/>`
+      + `<rect x="16" y="16" width="380" height="60" rx="8" fill="#f1f3f4"/>`
+      + `<text x="34" y="52" font-family="system-ui" font-size="15" fill="#5f6368">${isText ? "Type the text you see" : "Select all images below, then send"}</text>`
+      + body
+      + `<rect x="20" y="600" width="180" height="44" rx="8" fill="#1a73e8"/>`
+      + `<text x="110" y="628" text-anchor="middle" font-family="system-ui" font-size="15" fill="#ffffff">Send</text></svg>`;
+    return {
+      jobId: c.jobId, kind: c.kind, url: c.url, mode: isText ? "text" : "point",
+      image: btoa(svg), mediaType: "image/svg+xml", viewport: { width: w, height: h },
+      box: isText ? { x: 40, y: 250, width: 332, height: 90 } : { x: 20, y: 190, width: 372, height: 372 },
+      hint: isText ? "Type the characters, then tap Send." : "Tap each picture the challenge asks for, then tap Send.",
+    };
+  }
   /** priorApplications + warning, as every job surface carries them. */
   function priorFields(job) {
     const applied = (a) => a.submittedAt || ["submitted", "interview", "offer", "rejected", "ghosted"].includes(a.status);
@@ -732,11 +756,24 @@ export function createDemo() {
       const list = (S.captchas || []).filter((c) => !q.status || c.status === q.status).sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
       return { pending: (S.captchas || []).filter((c) => c.status === "pending" || c.status === "solving").length, captchas: list };
     }
-    const cm = p.match(/^\/api\/captchas\/([^/]+)(?:\/(reopen))?$/);
+    const cm = p.match(/^\/api\/captchas\/([^/]+)(?:\/(reopen|challenge|solve))?$/);
     if (cm) {
       const id = decodeURIComponent(cm[1]);
       const c = (S.captchas || []).find((x) => x.jobId === id);
       if (!c) err(404, `No captcha recorded for ${id}.`);
+      if (method === "GET" && cm[2] === "challenge") {
+        // mirrors GET /api/captchas/:id/challenge: the Mac's browser as a tappable picture.
+        if (c.status === "solved") err(409, "Nothing is waiting on this page right now.");
+        return { challenge: demoChallenge(c) };
+      }
+      if (method === "POST" && cm[2] === "solve") {
+        // mirrors POST /api/captchas/:id/solve: replay the user's own taps. The demo accepts them as-is and
+        // reports the challenge cleared, so the whole phone-to-Mac loop can be walked offline.
+        const actions = Array.isArray(body?.actions) ? body.actions : [];
+        if (!actions.length) err(400, "actions must be a non-empty array");
+        c.status = "solved"; c.attempts = (c.attempts || 0) + 1; c.lastSeen = new Date().toISOString();
+        return { interactive: false, cleared: true, kind: c.kind, kinds: c.kinds || [c.kind], mode: c.kind === "recaptcha" ? "point" : "text" };
+      }
       if (method === "POST" && cm[2] === "reopen") { c.status = "solving"; return { reopened: true, inspection: null }; }
       if (method === "POST") {
         if (!["pending", "solving", "solved", "skipped"].includes(body?.status)) err(400, "status must be pending, solving, solved or skipped");

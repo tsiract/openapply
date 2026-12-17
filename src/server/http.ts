@@ -415,6 +415,23 @@ export async function startServer(
         try { return send(res, 200, { reopened: true, inspection: await inspectForm(c) }); }
         catch (e) { throw new HttpError(409, e instanceof Error ? e.message : String(e)); }
       }
+      // Solve the challenge from the phone PWA (src/apply/remote-solve.ts): GET a screenshot of the Mac's browser to
+      // tap on, POST the taps back. Every click replayed in the Mac's browser is one the user made on the phone;
+      // OpenApply never reads the challenge or answers it. A 409 carries the plain reason (no page open, nothing up).
+      if (method === "GET" && b === "captchas" && c && d === "challenge") {
+        const capture = await fn<(id: string) => Promise<unknown>>("apply/remote-solve", "captureChallenge");
+        try { return send(res, 200, { challenge: await capture(c) }); }
+        catch (e) { throw new HttpError(409, e instanceof Error ? e.message : String(e)); }
+      }
+      if (method === "POST" && b === "captchas" && c && d === "solve") {
+        const body = await readBody(req);
+        const validate = await fn<(a: unknown) => unknown>("apply/remote-solve", "validateActions");
+        let actions: unknown;
+        try { actions = validate(body?.actions); } catch (e) { throw new HttpError(400, e instanceof Error ? e.message : String(e)); }
+        const apply = await fn<(id: string, a: unknown) => Promise<unknown>>("apply/remote-solve", "applySolveActions");
+        try { return send(res, 200, await apply(c, actions)); }
+        catch (e) { throw new HttpError(409, e instanceof Error ? e.message : String(e)); }
+      }
       if (method === "POST" && b === "captchas" && c && !d) {
         const body = await readBody(req);
         if (!["pending", "solving", "solved", "skipped"].includes(body.status)) throw new HttpError(400, "status must be pending, solving, solved or skipped");

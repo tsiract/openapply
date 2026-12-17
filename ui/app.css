@@ -1144,3 +1144,16 @@ textarea.letter-edit { min-height: 320px; padding: 16px 18px; font: 15px/1.6 var
 .lesson .input { width: 100%; }
 .lesson-src { margin: 4px 0 0; font-size: 12.5px; }
 .panel-contact { margin: 0 0 6px; font-size: 13px; color: var(--ink-2); }
+
+/* ---- captcha solver: the Mac's browser as a tappable picture (phone PWA) ---- */
+.solver { margin-top: 14px; }
+.solve { display: grid; gap: 8px; }
+.solve .hint { margin: 0; font-size: 12.5px; color: var(--ink-3); }
+.solve .hint.bad { color: var(--danger); }
+.solve-stage { position: relative; line-height: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); }
+.solve-shot { display: block; width: 100%; height: auto; touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; }
+.solve-box { position: absolute; pointer-events: none; border: 2px solid var(--accent); border-radius: 4px; box-shadow: 0 0 0 9999px rgb(15 107 79 / .14); }
+.solve-row { display: flex; gap: 8px; }
+.solve-row .input { flex: 1; min-width: 0; }
+.solve-status { align-self: center; font-size: 12.5px; }
+.solve-status.bad { color: var(--danger); }

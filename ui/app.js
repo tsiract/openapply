@@ -2448,18 +2448,115 @@ async function viewCaptchas() {
       <span class="chip warn">${icon("warn")} Waiting</span>
     </div>
     <div class="chips" style="margin-top:12px">
-      <button type="button" class="btn sm primary" data-action="cap-reopen" data-id="${r.jobId}">Reopen the form</button>
+      <button type="button" class="btn sm primary" data-action="cap-solve" data-id="${r.jobId}">Solve on this phone</button>
+      <button type="button" class="btn sm" data-action="cap-reopen" data-id="${r.jobId}">Reopen the form</button>
       <button type="button" class="btn sm" data-action="cap-solved" data-id="${r.jobId}">${icon("ok")} I cleared it</button>
       <button type="button" class="btn sm ghost" data-action="cap-skip" data-id="${r.jobId}">Skip</button>
       ${r.url && html`<a class="btn sm ghost" href="${r.url}" target="_blank" rel="noopener">Open the page ${icon("ext")}</a>`}
     </div>
     <p class="hint" data-cap-msg role="status" hidden></p>
+    <div class="solver" data-solver data-id="${r.jobId}" hidden></div>
   </section>`;
   paint(id, html`
     <div class="head"><div><div class="eyebrow">Captchas</div><h1 class="title">Challenges to clear yourself</h1>
-      <p class="lede">A bot check or login wall stopped a run and left the browser open. OpenApply never answers one for you. Reopen the form here — or clear it from your phone on the local PWA — then mark it cleared so the application moves on.</p></div></div>
+      <p class="lede">A bot check or login wall stopped a run and left the browser open. OpenApply never answers one for you — but you can clear it from your phone: tap where you would click on your Mac (or drag the slider, or type the text) and those exact taps are replayed in the Mac's browser. Reopen the form here, solve it on the phone, then mark it cleared so the application moves on.</p></div></div>
     ${rows.length ? html`<div class="stack">${rows.map(card)}</div>`
       : html`<div class="empty"><h3>Nothing waiting</h3><p>When a CAPTCHA, login wall or bot check stops a run, it lands here so you can come back and clear it yourself.</p></div>`}`);
+}
+
+// ---- solve a challenge from the phone (src/apply/remote-solve.ts) ----
+// The Mac's browser is screenshotted and shown here as a picture. A tap becomes a click at the same page coordinate,
+// a drag becomes a slider drag, typed text is typed into the machine — all replayed in the browser on the Mac. The
+// user makes every move; OpenApply only relays it. A pointer that moves less than this is a tap, not a drag.
+const SOLVE_TAP_PX = 8;
+const solverHost = (a) => { const card = a.closest("[data-cap]"); return card ? $("[data-solver]", card) : null; };
+const shotSrc = (c) => `data:${c.mediaType || "image/jpeg"};base64,${c.image}`;
+
+function solverMarkup(jobId, c) {
+  const vw = c.viewport?.width || 1, vh = c.viewport?.height || 1;
+  const box = c.box
+    ? html`<span class="solve-box" style="left:${(100 * c.box.x / vw).toFixed(2)}%;top:${(100 * c.box.y / vh).toFixed(2)}%;width:${(100 * c.box.width / vw).toFixed(2)}%;height:${(100 * c.box.height / vh).toFixed(2)}%"></span>`
+    : "";
+  return html`<div class="solve" data-solve-body data-id="${jobId}" data-vw="${vw}" data-vh="${vh}">
+    <p class="hint">${c.hint || "Tap where you would click on your Mac."}</p>
+    <div class="solve-stage">
+      <img class="solve-shot" src="${shotSrc(c)}" alt="Your Mac's browser, waiting for you to clear the challenge" draggable="false">
+      ${box}
+    </div>
+    ${c.mode === "text" ? html`<div class="solve-row">
+      <input class="input" data-solve-input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type the answer shown">
+      <button type="button" class="btn sm primary" data-action="cap-solve-text" data-id="${jobId}">Send answer</button>
+    </div>` : ""}
+    <div class="chips" style="margin-top:10px">
+      ${c.mode === "text" ? "" : html`<button type="button" class="btn sm primary" data-action="cap-solve-verify" data-id="${jobId}">Verify</button>`}
+      <button type="button" class="btn sm ghost" data-action="cap-solve-refresh" data-id="${jobId}">Refresh image</button>
+      <span class="muted solve-status" data-solve-status role="status"></span>
+    </div>
+  </div>`;
+}
+
+/** Fetch the challenge from the Mac and paint the solver into the card. */
+async function mountSolver(host, jobId) {
+  const body = $("[data-solve-body]", host);
+  if (body) { body.dataset.busy = "1"; const s = $("[data-solve-status]", host); if (s) s.textContent = "Loading the challenge from your Mac…"; }
+  else host.innerHTML = html`<p class="hint">Loading the challenge from your Mac…</p>`;
+  let c;
+  try { c = (await get(`/api/captchas/${enc(jobId)}/challenge`))?.challenge; }
+  catch (e) {
+    host.innerHTML = html`<p class="hint bad">${e.message}</p>
+      <div class="chips" style="margin-top:8px">
+        <button type="button" class="btn sm" data-action="cap-reopen" data-id="${jobId}">Reopen the form</button>
+        <button type="button" class="btn sm ghost" data-action="cap-solve" data-id="${jobId}">Try again</button>
+      </div>`;
+    return;
+  }
+  if (!c) { host.innerHTML = html`<p class="hint">Nothing to solve right now.</p>`; return; }
+  host.innerHTML = solverMarkup(jobId, c);
+  wireSolver(host, jobId);
+}
+
+/** Turn a pointer on the picture into a click or a drag, in viewport CSS px. */
+function wireSolver(host, jobId) {
+  const body = $("[data-solve-body]", host);
+  const img = body && $(".solve-shot", host);
+  if (!body || !img) return;
+  const vw = Number(body.dataset.vw) || 1, vh = Number(body.dataset.vh) || 1;
+  const at = (ev) => {
+    const r = img.getBoundingClientRect();
+    const fx = r.width ? Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)) : 0;
+    const fy = r.height ? Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height)) : 0;
+    return { x: Math.round(fx * vw), y: Math.round(fy * vh) };
+  };
+  let start = null;
+  img.addEventListener("pointerdown", (ev) => {
+    if (body.dataset.busy === "1") return;
+    start = at(ev);
+    try { img.setPointerCapture(ev.pointerId); } catch { /* older Safari */ }
+    ev.preventDefault();
+  });
+  img.addEventListener("pointerup", async (ev) => {
+    if (!start || body.dataset.busy === "1") { start = null; return; }
+    const from = start; start = null;
+    const to = at(ev);
+    const action = Math.hypot(to.x - from.x, to.y - from.y) < SOLVE_TAP_PX
+      ? { kind: "click", x: from.x, y: from.y }
+      : { kind: "drag", x1: from.x, y1: from.y, x2: to.x, y2: to.y };
+    await sendSolve(host, jobId, [action]);
+  });
+  img.addEventListener("pointercancel", () => { start = null; });
+}
+
+/** Send one round of actions and repaint with whatever the Mac's browser shows next. */
+async function sendSolve(host, jobId, actions) {
+  const body = $("[data-solve-body]", host);
+  const status = $("[data-solve-status]", host);
+  if (body) body.dataset.busy = "1";
+  if (status) { status.textContent = "Sending to your Mac…"; status.classList.remove("bad"); }
+  let r;
+  try { r = await post(`/api/captchas/${enc(jobId)}/solve`, { actions }); }
+  catch (e) { if (status) { status.textContent = e.message; status.classList.add("bad"); } if (body) body.dataset.busy = ""; return; }
+  if (r?.cleared) { toast("Cleared. The challenge is gone."); await refreshGlobals(); await VIEWS.captchas(); return; }
+  await mountSolver(host, jobId);
 }
 
 async function viewProfile() {
@@ -4046,6 +4143,33 @@ document.addEventListener("click", async (e) => {
       try { await post(`/api/captchas/${enc(a.dataset.id)}/reopen`); toast("Reopened the form in the browser. Clear the challenge there, then mark it cleared."); }
       catch (e) { toast(e.message, { err: true }); a.disabled = false; break; }
       await refreshGlobals(); await VIEWS.captchas();
+      break;
+    }
+    case "cap-solve": {
+      const host = solverHost(a);
+      if (!host) break;
+      host.hidden = false;
+      a.disabled = true;
+      await mountSolver(host, a.dataset.id);
+      a.disabled = false;
+      break;
+    }
+    case "cap-solve-refresh": {
+      const host = solverHost(a);
+      if (host) await mountSolver(host, a.dataset.id);
+      break;
+    }
+    case "cap-solve-verify": {
+      const host = solverHost(a);
+      if (host) await sendSolve(host, a.dataset.id, [{ kind: "verify" }]);
+      break;
+    }
+    case "cap-solve-text": {
+      const host = solverHost(a);
+      if (!host) break;
+      const value = ($("[data-solve-input]", host)?.value || "").trim();
+      if (!value) { toast("Type the answer first.", { err: true }); break; }
+      await sendSolve(host, a.dataset.id, [{ kind: "text", value }, { kind: "verify" }]);
       break;
     }
     case "cap-solved": case "cap-skip": {
