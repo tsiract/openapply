@@ -86,6 +86,16 @@ CREATE TABLE IF NOT EXISTS outreach (
   notes TEXT
 );
 CREATE INDEX IF NOT EXISTS outreach_company ON outreach(lower(company));
+CREATE TABLE IF NOT EXISTS captchas (
+  job_id TEXT PRIMARY KEY,
+  company TEXT, title TEXT, ats TEXT, url TEXT,
+  kind TEXT NOT NULL DEFAULT 'other',
+  kinds TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 1,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL
+);
 `;
 
 /* Kept apart from SCHEMA: the compaction migration runs between the tables and the triggers. */

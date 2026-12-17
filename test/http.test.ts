@@ -394,6 +394,27 @@ test("GET/PUT /api/ask/config read and write ~/.openapply/ask.json without ever 
   assert.equal(cleared.body.hasApiKey, false, "an empty key removes it");
 });
 
+test("allowHosts: an opted-in tailnet name is served on that Host; every other host still 403", async () => {
+  // A phone on the same Tailnet reaches the server by its tailnet name; the user opts the name in so the guard lets it through.
+  const extra = await startServer(0, { uiDir, allowHosts: ["myhost.tailnet.ts.net"] });
+  try {
+    const u = new URL(extra.url);
+    const status = (host: string, init: { method?: string; headers?: Record<string, string> } = {}) => new Promise<number>((ok, fail) => {
+      const req = request({ host: u.hostname, port: u.port, path: "/api/pipeline", method: init.method ?? "GET",
+        headers: { host, ...(init.headers ?? {}) } }, res => { res.resume(); ok(res.statusCode!); });
+      req.on("error", fail); req.end();
+    });
+    assert.equal(await status(`myhost.tailnet.ts.net:${u.port}`), 200); // with the port, as a browser sends it
+    assert.equal(await status("myhost.tailnet.ts.net"), 200);           // bare, as tailscale serve forwards it
+    assert.equal(await status("evil.example"), 403);                     // not opted in: still refused
+    assert.equal(await status(`localhost:${u.port}`), 200);              // loopback still works alongside
+    // A mutating request from the phone carries the tailnet Origin; it passes the origin check and needs only the header.
+    const H2 = { origin: "https://myhost.tailnet.ts.net", "x-openapply": "1", "content-type": "application/json" };
+    assert.equal(await status(`myhost.tailnet.ts.net:${u.port}`, { method: "POST", headers: H2 }), 404); // guard passed: 404 (no POST route), not 403
+    assert.equal(await status(`myhost.tailnet.ts.net:${u.port}`, { method: "POST", headers: { ...H2, origin: "https://evil.example" } }), 403);
+  } finally { await extra.close(); }
+});
+
 test("GET /api/jobs/:id marks a pack whose resume is the master resume unchanged as baseResume, so the drawer never calls it tailored", async () => {
   const { saveResume, loadResume } = await import("../src/profile.js");
   saveResume({ name: "Jane Doe", contact: { email: "jane@example.com" }, experience: [{ company: "Acme", title: "Engineer", bullets: ["Built 3 tools"] }], education: [] });

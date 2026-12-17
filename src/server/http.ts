@@ -25,6 +25,8 @@ import { appliedRows, assertNotDuplicate, DuplicateApplicationError, priorFields
 import { companyWebsite } from "../website.js";
 import { loadResume } from "../profile.js";
 import { loadStrategy } from "../strategy.js";
+import { listCaptchas, pendingCaptchas, setCaptchaStatus, type CaptchaStatus } from "../captchas.js";
+import { listSubscriptions, pushStatus, sendPush, setPushEnabled, subscribePush, unsubscribePush } from "../pwa.js";
 import { ask, askConfig, askConfigView, askOutreach, askStatus, applyMode, clearAskThread, compactMessages, loadAskThread, panelDraft, saveAskConfig, saveAskThread, saveFileConfig, askStrategy, validateMessages, validateThread, type AskDeps, type AskEvent, type AskMessage } from "../ask.js";
 import type { ApplicationStatus, Job, JobFilters } from "../types.js";
 
@@ -37,6 +39,12 @@ export interface ServerOptions {
   runDeps?: RunDeps;
   /** Provider stand-ins for the Ask panel (tests). */
   askDeps?: AskDeps;
+  /**
+   * Extra Host names the dashboard accepts, on top of 127.0.0.1 and localhost. A phone on the same Tailnet reaches
+   * the server by its tailnet name, which the DNS-rebinding guard would otherwise refuse. Give a bare host
+   * ("myhost.tailnet.ts.net") or host:port. OPENAPPLY_ALLOW_HOSTS (comma-separated) does the same.
+   */
+  allowHosts?: string[];
 }
 
 class HttpError extends Error {
@@ -48,6 +56,7 @@ const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".pdf": "application/pdf",
   ".json": "application/json; charset=utf-8", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 const PACK_FILES = new Set(["resume.pdf", "cover-letter.pdf", "pack.json"]);
 const MAX_BODY = 1_000_000;
@@ -244,11 +253,16 @@ export async function startServer(
     return result;
   }
 
-  // The bind address (OPENAPPLY_BIND; loopback by default) and the extra hostnames the dashboard answers on
-  // (OPENAPPLY_ALLOWED_HOSTS, comma-separated; "*" accepts any). A preview/LAN/proxy URL sends its own Host header,
-  // which the loopback default would reject: list it here (or bind to a non-loopback address) to let it through.
+  // The bind address (OPENAPPLY_BIND; loopback by default) and the extra hostnames the dashboard answers on.
+  // OPENAPPLY_ALLOWED_HOSTS (comma-separated; "*" accepts any) is the env form; --allow-host / OPENAPPLY_ALLOW_HOSTS
+  // adds a phone's tailnet name the same way, so it reaches the dashboard over the Tailnet. A preview/LAN/proxy URL
+  // sends its own Host header, which the loopback default would reject: list it here (or bind off loopback) to let it
+  // through. Every other Host is refused, which keeps the DNS-rebinding guard intact (evil.example stays 403).
   const loopbackBind = bind === "127.0.0.1" || bind === "localhost" || bind === "::1";
-  const extraHosts = (process.env.OPENAPPLY_ALLOWED_HOSTS ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  const extraHosts = [
+    ...(process.env.OPENAPPLY_ALLOWED_HOSTS ?? "").split(","),
+    ...(opts.allowHosts ?? (process.env.OPENAPPLY_ALLOW_HOSTS ?? "").split(",")),
+  ].map(s => s.trim().toLowerCase()).filter(Boolean);
   const anyHost = extraHosts.includes("*") || !loopbackBind; // a non-loopback bind is itself an opt-in to outside hosts
   const hostOk = (host?: string): boolean => {
     if (!host) return true; // an HTTP/1.0 client with no Host header: nothing to rebind against
@@ -360,6 +374,52 @@ export async function startServer(
         if (body.applyMode !== "direct" && body.applyMode !== "all") throw new HttpError(400, 'applyMode must be "direct" or "all"');
         saveFileConfig({ applyMode: body.applyMode });
         return send(res, 200, { applyMode: applyMode() });
+      }
+      // Phone push (src/pwa.ts): the Settings card's state, and the phone's own subscribe/unsubscribe. Off until the
+      // user turns it on; a `true` here never sends on its own — only a run that needs the user pushes.
+      if (method === "GET" && b === "push" && !c) return send(res, 200, pushStatus());
+      if (method === "PUT" && b === "push" && !c) {
+        const body = await readBody(req);
+        if (typeof body.enabled !== "boolean") throw new HttpError(400, "enabled must be true or false");
+        return send(res, 200, { ...pushStatus(), enabled: setPushEnabled(body.enabled) });
+      }
+      if (method === "POST" && b === "push" && c === "subscribe" && !d) {
+        const body = await readBody(req);
+        const sub = body?.subscription ?? body;
+        const keys = sub?.keys;
+        if (typeof sub?.endpoint !== "string" || typeof keys?.p256dh !== "string" || typeof keys?.auth !== "string") {
+          throw new HttpError(400, "a subscription with an endpoint, p256dh and auth is required");
+        }
+        subscribePush({ endpoint: sub.endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth }, createdAt: new Date().toISOString(), ...(typeof body.label === "string" ? { label: body.label } : {}) });
+        return send(res, 200, { subscribed: true, subscriptions: listSubscriptions().length });
+      }
+      if (method === "POST" && b === "push" && c === "unsubscribe" && !d) {
+        const body = await readBody(req);
+        if (typeof body?.endpoint !== "string") throw new HttpError(400, "endpoint is required");
+        return send(res, 200, { unsubscribed: true, subscriptions: unsubscribePush(body.endpoint) });
+      }
+      // Send one now, so the Settings page can prove the phone is set up.
+      if (method === "POST" && b === "push" && c === "test" && !d) {
+        return send(res, 200, await sendPush({ title: "OpenApply", body: "Test notification — your phone is set up.", url: "/#/settings", tag: "test" }));
+      }
+      // CAPTCHAs met while applying: the revisit list. OpenApply never solves one; the user clears it (visible browser
+      // or the phone PWA). GET reads, POST :jobId sets the status, POST :jobId/reopen brings the form back up.
+      if (method === "GET" && b === "captchas" && !c) {
+        const status = q.get("status");
+        if (status && !["pending", "solving", "solved", "skipped"].includes(status)) throw new HttpError(400, "status must be pending, solving, solved or skipped");
+        return send(res, 200, { pending: pendingCaptchas(), captchas: listCaptchas((status as CaptchaStatus) || undefined) });
+      }
+      if (method === "POST" && b === "captchas" && c && d === "reopen") {
+        const inspectForm = await fn<(id: string) => Promise<unknown>>("apply/engine", "inspectForm");
+        try { setCaptchaStatus(c, "solving"); } catch { throw new HttpError(404, `No captcha recorded for ${c}.`); }
+        try { return send(res, 200, { reopened: true, inspection: await inspectForm(c) }); }
+        catch (e) { throw new HttpError(409, e instanceof Error ? e.message : String(e)); }
+      }
+      if (method === "POST" && b === "captchas" && c && !d) {
+        const body = await readBody(req);
+        if (!["pending", "solving", "solved", "skipped"].includes(body.status)) throw new HttpError(400, "status must be pending, solving, solved or skipped");
+        try { return send(res, 200, setCaptchaStatus(c, body.status as CaptchaStatus)); }
+        catch (e) { throw new HttpError(404, e instanceof Error ? e.message : String(e)); }
       }
       // A question about one strategy card (a lead company in strategy.json), streamed like a job's. Read-only.
       if (method === "POST" && b === "strategy" && c === "ask" && !d) {

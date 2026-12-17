@@ -24,6 +24,7 @@ import { linkedin } from "./adapters/linkedin.js";
 import { assertLinkedInPace, isLinkedInJobId } from "./linkedin-pace.js";
 import { closeBrowser, closePage, fullPageShot, openPage, pageFor } from "./browser.js";
 import { detectCaptcha } from "./captcha.js";
+import { recordCaptcha } from "../captchas.js";
 import { adapterFor, isWorkday, refineForPage, type AdapterName } from "./detect.js";
 import { suggest, type MapContext } from "./fieldmap.js";
 
@@ -134,6 +135,7 @@ async function inspectInner(jobId: string): Promise<FormInspection> {
   const { page, adapter } = await open(job);
   const fields = withSuggestions(await adapter.discover(page), context(jobId));
   const captcha = await detectCaptcha(page);
+  if (captcha.interactive) recordCaptcha({ ...job, url: page.url() }, captcha.kinds); // revisit list: the user clears it
   return {
     jobId, adapter: adapter.name, url: page.url(), fields,
     missing: fields.filter(f => f.required && !f.suggested).map(f => f.label),
@@ -231,6 +233,7 @@ async function fillInner(jobId: string, answers: Record<string, string>, remembe
   }
 
   const captcha = await detectCaptcha(page);
+  if (captcha.interactive) recordCaptcha({ ...job, url: page.url() }, captcha.kinds); // revisit list: the user clears it
   if (captcha.invisible && !captcha.interactive) {
     skipped.push({ key: "captcha", label: "CAPTCHA", reason: `hasInvisibleCaptcha (${captcha.kinds.join(", ")}): background check only, usually passes in a real browser` });
   }
@@ -377,6 +380,7 @@ async function submitInner(jobId: string, confirmationCode?: string): Promise<Su
 
   const before = await detectCaptcha(page);
   if (before.interactive) {
+    recordCaptcha({ ...job, url: page.url() }, before.kinds);
     return finish("needs_human", `CAPTCHA on the page (${before.kinds.join(", ")}). OpenApply does not solve CAPTCHAs: the browser is left open for the user to finish and submit.`);
   }
   const formUrl = page.url();
@@ -391,6 +395,8 @@ async function submitInner(jobId: string, confirmationCode?: string): Promise<Su
     return finish("verification_failed", `NOT submitted: ${outcome.why}. Clearing a CAPTCHA in the OpenApply window does not help here. ${inOwnBrowser}`, elsewhere);
   }
   if (outcome.kind === "captcha") {
+    const kinds = (await detectCaptcha(page).catch(() => ({ kinds: [] as string[] }))).kinds;
+    recordCaptcha({ ...job, url: page.url() }, kinds);
     return adapter.name === "lever"
       ? finish("needs_human", `A CAPTCHA challenge appeared after clicking submit; Lever usually rejects this window even after it is cleared. ${inOwnBrowser}`, elsewhere)
       : finish("needs_human", "A CAPTCHA challenge appeared after clicking submit. The browser is left open for the user to complete it.");

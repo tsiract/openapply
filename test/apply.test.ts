@@ -436,6 +436,13 @@ test("captcha fixture: interactive challenge stops at needs_human, page stays op
   assert.equal(db.getApplication(id)?.status, "needs_human");
   assert.ok(openPage(id), "browser page left open for the user");
   assert.match(openPage(id)!.url(), /\/captcha\/apply$/, "never submitted");
+  // the revisit list: the challenge is recorded so the user can come back to it (src/captchas.ts)
+  const { getCaptcha, pendingCaptchas } = await import("../src/captchas.js");
+  const rec = getCaptcha(id);
+  assert.ok(rec, "the challenge is recorded for revisit");
+  assert.equal(rec!.kind, "recaptcha");
+  assert.equal(rec!.status, "pending");
+  assert.ok(pendingCaptchas() >= 1);
 });
 
 test("submit refuses when the filled page is gone (restart)", async () => {

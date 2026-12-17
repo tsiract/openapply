@@ -80,6 +80,7 @@ const S = {
   askCard: null, // the card whose Ask panel is open: "strategy:<company>" or "outreach:<id>"
   browser: null, // { up, port }: whether the fill browser (where filled forms are held) answers
   todos: [], // /api/todos: answers only the user can write, one entry per question across saved and drafted packs
+  captchaPending: 0, // /api/captchas: how many challenges wait on the user
 };
 let demo = null;
 
@@ -121,10 +122,11 @@ async function jobDetail(id, fresh = false) {
 }
 
 async function refreshGlobals() {
-  const [stats, fu, prof, out, br, td] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach"), get("/api/browser"), get("/api/todos")]);
+  const [stats, fu, prof, out, br, td, cap] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach"), get("/api/browser"), get("/api/todos"), get("/api/captchas?status=pending")]);
   if (stats.status === "fulfilled" && stats.value) S.stats = stats.value;
   S.browser = br.status === "fulfilled" ? br.value : null;
   if (td.status === "fulfilled" && Array.isArray(td.value)) S.todos = td.value;
+  S.captchaPending = cap.status === "fulfilled" ? (cap.value?.pending || 0) : 0;
   S.followups = fu.status === "fulfilled" && Array.isArray(fu.value) ? fu.value : [];
   S.drafts = out.status === "fulfilled" && Array.isArray(out.value) ? out.value.filter((o) => o.status === "draft") : [];
   if (prof.status === "fulfilled" && prof.value) S.profileData = prof.value;
@@ -279,6 +281,7 @@ const NAV = [
   ["search", "Search", "s", "search", "in-more"],
   ["profile", "Profile", "f", "user", "in-more"],
   ["settings", "Settings", "e", "gear", "in-more"],
+  ["captchas", "Captchas", "c", "warn", "in-more"],
 ];
 const MORE = NAV.filter((n) => n[4] === "in-more");
 
@@ -291,6 +294,7 @@ function renderChrome() {
     if (name === "review" && filled > 0) return html`<span class="count hot" aria-label="${filled} waiting">${filled}</span>`;
     if (name === "outreach" && due > 0) return html`<span class="count" aria-label="${due} outreach to handle">${due}</span>`;
     if (name === "answers" && todoCount() > 0) return html`<span class="count" aria-label="${todoCount()} answers to write">${todoCount()}</span>`;
+    if (name === "captchas" && S.captchaPending > 0) return html`<span class="count hot" aria-label="${S.captchaPending} challenges to clear">${S.captchaPending}</span>`;
     return "";
   };
   $("#nav").innerHTML = String(html`${NAV.map(([name, label, key, ic, cls, shortLabel]) => html`
@@ -339,7 +343,7 @@ $("#nav").addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#mo
 // router
 
 const view = $("#view");
-const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile, settings: viewSettings };
+const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile, settings: viewSettings, captchas: viewCaptchas };
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -2326,13 +2330,36 @@ const REGION_OPTS = [
   ["africa", "Africa"], ["oceania", "Oceania (ANZ)"],
 ];
 
+const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window && window.isSecureContext;
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+
+/** Ask this browser for a push subscription with the server's VAPID key. Throws a plain reason the user can act on. */
+async function ensurePushSubscription(publicKey) {
+  if (!pushSupported()) throw new Error("Push needs this page over https (Tailscale) in a browser that supports it.");
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") throw new Error("Notifications are blocked. Allow them for this site in your browser, then try again.");
+  const reg = await navigator.serviceWorker.ready;
+  const existing = await reg.pushManager.getSubscription();
+  if (existing) return existing;
+  return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) });
+}
+
 async function viewSettings() {
   const id = ++S.renderId;
   paint(id, skeleton(3));
-  let s;
-  try { s = await get("/api/settings"); } catch (e) { return paint(id, errorState(e)); }
+  let s, p;
+  try { [s, p] = await Promise.all([get("/api/settings"), get("/api/push")]); } catch (e) { return paint(id, errorState(e)); }
   const mode = s?.applyMode === "direct" ? "direct" : "all";
   const row = ([val, label, on]) => html`<input type="radio" id="am-${val}" name="applyMode" value="${val}" ${on ? "checked" : ""}><label for="am-${val}">${label}</label>`;
+  const prow = ([val, label, on]) => html`<input type="radio" id="pu-${val}" name="pushEnabled" value="${val}" ${on ? "checked" : ""}><label for="pu-${val}">${label}</label>`;
+  const pushOn = p?.enabled === true;
+  const canPush = pushSupported();
   paint(id, html`
     <div class="head"><div><div class="eyebrow">Settings</div><h1 class="title">How OpenApply applies</h1>
       <p class="lede">Direct forms are the employer's own application page (Greenhouse, Lever, Ashby and the generic filler). Easy Apply is a site-hosted wizard, like LinkedIn's.</p></div></div>
@@ -2348,6 +2375,22 @@ async function viewSettings() {
         <li><b>Allow Easy Apply too</b> — also fill LinkedIn's Easy Apply wizard (you still click its final Submit yourself).</li>
       </ul>
       <p class="hint" id="settings-msg" role="status" hidden></p>
+    </section>
+    <section class="card panel">
+      <h3>Phone notifications</h3>
+      <p class="help">When a run stops and needs you — a CAPTCHA to clear, a form to review — OpenApply pushes your phone. Saved to <code>ask.json</code>; nothing is sent until a run actually needs you.</p>
+      <span class="lbl" id="lb-push">Push to my phone</span>
+      <div class="tri" role="radiogroup" aria-labelledby="lb-push" data-path="pushEnabled">
+        ${[["on", "On", pushOn], ["off", "Off", !pushOn]].map(prow)}
+      </div>
+      <ul class="help">
+        <li>Needs this page open over <b>https on your Tailnet</b> (for example <code>tailscale serve</code>) and added to your home screen — a browser only allows notifications in a secure context.</li>
+        <li>${p?.subscriptions ? html`<b>${plural(p.subscriptions, "device", "devices")}</b> subscribed.` : "No device is subscribed yet."}${canPush ? "" : " This browser can't subscribe here."}</li>
+      </ul>
+      <div class="chips">
+        <button type="button" class="btn sm" data-action="push-test" ${p?.subscriptions ? "" : "disabled"}>Send a test</button>
+      </div>
+      <p class="hint" id="push-msg" role="status" hidden></p>
     </section>`);
   $('.tri[data-path="applyMode"]', view)?.addEventListener("change", async (e) => {
     const msg = $("#settings-msg");
@@ -2358,6 +2401,65 @@ async function viewSettings() {
       if (msg) { msg.textContent = err.message; msg.hidden = false; }
     }
   });
+  $('.tri[data-path="pushEnabled"]', view)?.addEventListener("change", async (e) => {
+    const msg = $("#push-msg");
+    const say = (text, err) => { if (msg) { msg.textContent = text; msg.hidden = false; msg.classList.toggle("bad", !!err); } };
+    if (e.target.value === "on") {
+      try {
+        const local = await ensurePushSubscription(p?.publicKey);
+        await api("POST", "/api/push/subscribe", { subscription: local.toJSON(), label: (navigator.platform || "").slice(0, 40) });
+        await api("PUT", "/api/push", { enabled: true });
+        await viewSettings();
+      } catch (err) {
+        // The setting is not on after all: put the radios back.
+        $$('.tri[data-path="pushEnabled"] input', view).forEach((r) => { r.checked = r.value === "off"; });
+        say(err.message, true);
+      }
+      return;
+    }
+    try {
+      await api("PUT", "/api/push", { enabled: false });
+      const reg = await navigator.serviceWorker.getRegistration?.();
+      const local = await reg?.pushManager.getSubscription();
+      if (local) { await api("POST", "/api/push/unsubscribe", { endpoint: local.endpoint }).catch(() => {}); await local.unsubscribe().catch(() => {}); }
+      await viewSettings();
+    } catch (err) { say(err.message, true); }
+  });
+}
+
+/** The revisit list: challenges a run met and left for the user to clear (src/captchas.ts). OpenApply never solves one. */
+const CAPTCHA_KIND = { recaptcha: "reCAPTCHA", hcaptcha: "hCaptcha", turnstile: "Cloudflare Turnstile", cloudflare: "Cloudflare", other: "Bot check" };
+const captchaKind = (k) => CAPTCHA_KIND[k] || human(k || "other");
+
+async function viewCaptchas() {
+  const id = ++S.renderId;
+  paint(id, skeleton(3));
+  let d;
+  try { d = await get("/api/captchas?status=pending"); } catch (e) { return paint(id, errorState(e)); }
+  S.captchaPending = d?.pending || 0;
+  const rows = d?.captchas || [];
+  const card = (r) => html`<section class="card panel" data-cap="${r.jobId}">
+    <div class="section-head" style="margin-top:0">
+      <div style="min-width:0">
+        <div class="eyebrow">${captchaKind(r.kind)}${r.ats ? ` · ${r.ats}` : ""}</div>
+        <h3 style="margin:2px 0 0">${r.title || "Application"}</h3>
+        <p class="muted" style="margin:2px 0 0">${r.company || "Unknown company"} · seen ${ago(r.lastSeen)}${r.attempts > 1 ? ` · ${plural(r.attempts, "try", "tries")}` : ""}</p>
+      </div>
+      <span class="chip warn">${icon("warn")} Waiting</span>
+    </div>
+    <div class="chips" style="margin-top:12px">
+      <button type="button" class="btn sm primary" data-action="cap-reopen" data-id="${r.jobId}">Reopen the form</button>
+      <button type="button" class="btn sm" data-action="cap-solved" data-id="${r.jobId}">${icon("ok")} I cleared it</button>
+      <button type="button" class="btn sm ghost" data-action="cap-skip" data-id="${r.jobId}">Skip</button>
+      ${r.url && html`<a class="btn sm ghost" href="${r.url}" target="_blank" rel="noopener">Open the page ${icon("ext")}</a>`}
+    </div>
+    <p class="hint" data-cap-msg role="status" hidden></p>
+  </section>`;
+  paint(id, html`
+    <div class="head"><div><div class="eyebrow">Captchas</div><h1 class="title">Challenges to clear yourself</h1>
+      <p class="lede">A bot check or login wall stopped a run and left the browser open. OpenApply never answers one for you. Reopen the form here — or clear it from your phone on the local PWA — then mark it cleared so the application moves on.</p></div></div>
+    ${rows.length ? html`<div class="stack">${rows.map(card)}</div>`
+      : html`<div class="empty"><h3>Nothing waiting</h3><p>When a CAPTCHA, login wall or bot check stops a run, it lands here so you can come back and clear it yourself.</p></div>`}`);
 }
 
 async function viewProfile() {
@@ -3581,7 +3683,7 @@ function zoom(src) {
 }
 
 function shortcuts() {
-  const rows = [[[IS_MAC ? "⌘" : "Ctrl", "K"], "Find anything: people, companies, applications, answers"], [["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "b"], "Scoreboard"], [["g", "r"], "Review"], [["g", "w"], "Answers to write"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["g", "e"], "Settings"], [["Esc"], "Close panel"]];
+  const rows = [[[IS_MAC ? "⌘" : "Ctrl", "K"], "Find anything: people, companies, applications, answers"], [["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "b"], "Scoreboard"], [["g", "r"], "Review"], [["g", "w"], "Answers to write"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["g", "e"], "Settings"], [["g", "c"], "Captchas"], [["Esc"], "Close panel"]];
   confirmModal({ title: "Keyboard shortcuts", body: html`<dl class="shortcuts">${rows.map(([keys, l]) => html`<dt>${keys.map((k) => html`<kbd>${k}</kbd>`)}</dt><dd>${l}</dd>`)}</dl>`, ok: "Got it", cancel: "Close" });
 }
 
@@ -3677,7 +3779,7 @@ document.addEventListener("keydown", async (e) => {
   const k = e.key;
   if (gPending && Date.now() - gPending < 1200) {
     gPending = 0;
-    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile", e: "settings" };
+    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile", e: "settings", c: "captchas" };
     if (map[k]) { e.preventDefault(); closeDrawer(); go(map[k]); }
     return;
   }
@@ -3939,6 +4041,31 @@ document.addEventListener("click", async (e) => {
       toast("Saved API key removed.");
       viewProfile();
       break;
+    case "cap-reopen": {
+      a.disabled = true;
+      try { await post(`/api/captchas/${enc(a.dataset.id)}/reopen`); toast("Reopened the form in the browser. Clear the challenge there, then mark it cleared."); }
+      catch (e) { toast(e.message, { err: true }); a.disabled = false; break; }
+      await refreshGlobals(); await VIEWS.captchas();
+      break;
+    }
+    case "cap-solved": case "cap-skip": {
+      const next = act === "cap-solved" ? "solved" : "skipped";
+      try { await post(`/api/captchas/${enc(a.dataset.id)}`, { status: next }); } catch (e) { toast(e.message, { err: true }); break; }
+      toast(next === "solved" ? "Marked cleared. The application can move on." : "Skipped. It stays out of the list.");
+      await refreshGlobals(); await VIEWS.captchas();
+      break;
+    }
+    case "push-test": {
+      const msg = $("#push-msg");
+      a.disabled = true;
+      try {
+        const r = await post("/api/push/test");
+        const text = r?.sent ? "Test sent. Check your phone." : "No device is subscribed yet.";
+        if (msg) { msg.textContent = text; msg.hidden = false; msg.classList.toggle("bad", !r?.sent); }
+      } catch (err) { if (msg) { msg.textContent = err.message; msg.hidden = false; msg.classList.add("bad"); } }
+      a.disabled = false;
+      break;
+    }
   }
   if (e.target.closest("[data-tab]")) { /* handled below */ }
 });
@@ -4308,6 +4435,12 @@ async function probe() {
   } finally { clearTimeout(timer); }
 }
 
+/** Install as a PWA (and enable push). Needs a secure context: https, or localhost on this machine. */
+function registerSw() {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  navigator.serviceWorker.register("sw.js").catch(() => { /* no PWA here: the dashboard works as a plain page */ });
+}
+
 async function boot() {
   if (qs.has("demo") && qs.get("demo") !== "0") startDemo("forced");
   else {
@@ -4320,6 +4453,7 @@ async function boot() {
     if (!S.stats) startDemo("offline");
   }
   if (!S.demo) { try { S.ask.status = await get("/api/ask"); } catch { /* an older server: no Ask panel */ } }
+  if (!S.demo) registerSw();
   await refreshGlobals();
   window.addEventListener("hashchange", route);
   await route();

@@ -16,7 +16,7 @@ Tests never touch your real data: each test file points `OPENAPPLY_HOME` at a te
 ## Ground rules
 
 - **Never submit without the user's approval.** `submit_application` only works with the one-time code from a fill, or an approval of that exact fill in the dashboard. Keep that gate intact in anything you add.
-- **Never solve or bypass a CAPTCHA, login wall or bot check.** Detect it, stop, and leave the visible browser to the user (`src/apply/captcha.ts`).
+- **Never solve or bypass a CAPTCHA, login wall or bot check for the user.** Detect it, record it for review (`src/captchas.ts`) and stop, leaving the visible browser to the user. The phone PWA may relay the user's own clearing of a challenge, but nothing here forges a token, clicks a challenge or answers one on the user's behalf.
 - **No invented facts.** Anything that writes resume or answer text goes through the truth and voice guards (`src/truth.ts`, `src/voice.ts`).
 - **No personal data in the repo.** Use the fictional people and companies in `test/fixtures/` (Jane Doe, Acme, Globex). `node scripts/release-check.mjs` runs in CI.
 - **Be polite to job boards.** Sources use the shared HTTP helper in `src/sources/http.ts` (timeouts, retries, backoff). Do not raise concurrency without a reason.

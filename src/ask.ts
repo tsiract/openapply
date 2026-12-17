@@ -83,6 +83,13 @@ export interface AskConfig {
    * LinkedIn Easy Apply (and any other site-hosted "easy apply" wizard). Default "all".
    */
   applyMode?: "direct" | "all";
+  /**
+   * Phone push (src/pwa.ts): the local server tells the user's phone when a run needs them, over the Tailnet PWA.
+   * Off unless the user turns it on in Settings.
+   */
+  pushEnabled?: boolean;
+  /** The VAPID contact (sub claim) for push; a mailto: or https: URL. Default "mailto:openapply@localhost". */
+  pushSubject?: string;
 }
 export interface AskStatus {
   available: boolean;

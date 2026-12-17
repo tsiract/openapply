@@ -175,6 +175,9 @@ const WEBSITES = { fieldnote: "https://fieldnote.example", tessellate: "https://
 const byId = (id) => JOBS.find((j) => j.id === id);
 const jid = (slug) => JOBS.find((j) => j.boardSlug === slug).id;
 
+// A stand-in VAPID public key for the offline demo (the real one the server makes on first use).
+const D_PUSH_KEY = "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U";
+
 // Mirrors src/eu.ts for the offline demo: where a posting is, how senior, and what its text says about a visa.
 const EU_COUNTRIES = /\b(austria|belgium|bulgaria|croatia|cyprus|czechia|czech republic|denmark|estonia|finland|france|germany|greece|hungary|ireland|italy|latvia|lithuania|luxembourg|malta|netherlands|holland|poland|portugal|romania|slovakia|slovenia|spain|sweden|norway|iceland|liechtenstein|switzerland|europe|european union|eu|eea)\b/i;
 const EU_CODES = /\b(AT|BE|BG|HR|CY|CZ|DK|EE|FI|FR|DE|GR|HU|IE|IT|LV|LT|LU|MT|NL|PL|PT|RO|SK|SI|ES|SE|NO|IS|LI|CH)\b/;
@@ -457,6 +460,11 @@ Jordan Reyes`,
     packs, apps, fills, events, eid,
     sync: { running: false, lastReport: { boards: 2340, ok: 2318, failed: 9, notFound: ["lever:oldco", "greenhouse:defunct"], jobsSeen: 14420, newJobs: 212, closed: 87, feeds: { remoteok: 96, remotive: 41, hn: 310, himalayas: 58 }, ms: 184000 } },
     lastSync: iso(7.5),
+    // mirrors the captchas table: challenges a run met and left for the user to clear
+    captchas: [
+      { jobId: jid("kestrelsecurity"), company: "Kestrel Security", title: "Product Manager, Identity", ats: "greenhouse", url: "https://boards.greenhouse.io/kestrelsecurity/jobs/6120044", kind: "hcaptcha", kinds: ["hcaptcha", "hcaptcha:invisible"], status: "pending", attempts: 2, firstSeen: iso(30), lastSeen: iso(0.4) },
+      { jobId: jid("cinderhq"), company: "Cinder", title: "Product Manager, Growth", ats: "lever", url: "https://jobs.lever.co/cinderhq/77ab-0f31/apply", kind: "recaptcha", kinds: ["recaptcha"], status: "pending", attempts: 1, firstSeen: iso(1.5), lastSeen: iso(1.5) },
+    ],
     outreach: [
       { id: 1, company: "Fieldnote", jobId: jid("fieldnote"), person: "Priya Natarajan", role: "hiring manager", channel: "email", contact: "priya@fieldnote.example", message: "Short note on your Platform PM role, with a teardown of your admin console.", sentAt: iso(24 * 8), status: "no_reply", followUps: 1, lastTouchAt: iso(24 * 8) },
       { id: 2, company: "Tessellate", jobId: jid("tessellate"), person: "Marcus Bell", role: "recruiter", channel: "linkedin", sentAt: iso(24 * 9), status: "sent", followUps: 0, lastTouchAt: iso(24 * 9) },
@@ -710,6 +718,31 @@ export function createDemo() {
     if (p === "/api/settings") {
       if (method === "PUT") S.applyMode = body?.applyMode === "direct" ? "direct" : "all";
       return { applyMode: S.applyMode || "all" };
+    }
+    if (p === "/api/push") {
+      // mirrors src/pwa.ts: the Settings card's push state. The demo never really subscribes or sends.
+      if (method === "PUT") S.pushEnabled = body?.enabled === true;
+      return { enabled: !!S.pushEnabled, publicKey: D_PUSH_KEY, subscriptions: S.pushSubs || 0, subject: "mailto:openapply@localhost" };
+    }
+    if (method === "POST" && p === "/api/push/subscribe") { S.pushSubs = (S.pushSubs || 0) + 1; return { subscribed: true, subscriptions: S.pushSubs }; }
+    if (method === "POST" && p === "/api/push/unsubscribe") { S.pushSubs = 0; return { unsubscribed: true, subscriptions: 0 }; }
+    if (method === "POST" && p === "/api/push/test") return { sent: S.pushSubs ? 1 : 0, dropped: 0, failed: 0 };
+    if (p === "/api/captchas") {
+      // mirrors src/captchas.ts: the revisit list, newest first, with a pending count
+      const list = (S.captchas || []).filter((c) => !q.status || c.status === q.status).sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
+      return { pending: (S.captchas || []).filter((c) => c.status === "pending" || c.status === "solving").length, captchas: list };
+    }
+    const cm = p.match(/^\/api\/captchas\/([^/]+)(?:\/(reopen))?$/);
+    if (cm) {
+      const id = decodeURIComponent(cm[1]);
+      const c = (S.captchas || []).find((x) => x.jobId === id);
+      if (!c) err(404, `No captcha recorded for ${id}.`);
+      if (method === "POST" && cm[2] === "reopen") { c.status = "solving"; return { reopened: true, inspection: null }; }
+      if (method === "POST") {
+        if (!["pending", "solving", "solved", "skipped"].includes(body?.status)) err(400, "status must be pending, solving, solved or skipped");
+        c.status = body.status;
+        return structuredClone(c);
+      }
     }
     if (p === "/api/find") {
       // A small stand-in for the server's find: every word must appear in one of a record's fields.
