@@ -2474,20 +2474,26 @@ const shotSrc = (c) => `data:${c.mediaType || "image/jpeg"};base64,${c.image}`;
 
 function solverMarkup(jobId, c) {
   const vw = c.viewport?.width || 1, vh = c.viewport?.height || 1;
-  const box = c.box
-    ? html`<span class="solve-box" style="left:${(100 * c.box.x / vw).toFixed(2)}%;top:${(100 * c.box.y / vh).toFixed(2)}%;width:${(100 * c.box.width / vw).toFixed(2)}%;height:${(100 * c.box.height / vh).toFixed(2)}%"></span>`
-    : "";
-  return html`<div class="solve" data-solve-body data-id="${jobId}" data-vw="${vw}" data-vh="${vh}">
-    <p class="hint">${c.hint || "Tap where you would click on your Mac."}</p>
+  // The picture is the challenge alone, shot from the Mac; `crop` is where it sits in the viewport, so a tap on the
+  // picture maps back to a page coordinate. data-c* carries that region to wireSolver.
+  const crop = c.crop || { x: 0, y: 0, width: vw, height: vh };
+  return html`<div class="solve" data-solve-body data-id="${jobId}"
+      data-cx="${crop.x}" data-cy="${crop.y}" data-cw="${crop.width}" data-ch="${crop.height}">
+    <div class="solve-hero">
+      <div class="solve-lede">
+        <div class="eyebrow">Solve on your Mac</div>
+        <p class="hint">${c.hint || "Tap where you would click on your Mac."}</p>
+      </div>
+      <button type="button" class="btn sm ghost" data-action="cap-solve-close" data-id="${jobId}">Close</button>
+    </div>
     <div class="solve-stage">
-      <img class="solve-shot" src="${shotSrc(c)}" alt="Your Mac's browser, waiting for you to clear the challenge" draggable="false">
-      ${box}
+      <img class="solve-shot" src="${shotSrc(c)}" alt="The challenge from your Mac's browser; tap the pictures it asks for" draggable="false">
     </div>
     ${c.mode === "text" ? html`<div class="solve-row">
       <input class="input" data-solve-input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type the answer shown">
       <button type="button" class="btn sm primary" data-action="cap-solve-text" data-id="${jobId}">Send answer</button>
     </div>` : ""}
-    <div class="chips" style="margin-top:10px">
+    <div class="chips">
       ${c.mode === "text" ? "" : html`<button type="button" class="btn sm primary" data-action="cap-solve-verify" data-id="${jobId}">Verify</button>`}
       <button type="button" class="btn sm ghost" data-action="cap-solve-refresh" data-id="${jobId}">Refresh image</button>
       <span class="muted solve-status" data-solve-status role="status"></span>
@@ -2520,12 +2526,14 @@ function wireSolver(host, jobId) {
   const body = $("[data-solve-body]", host);
   const img = body && $(".solve-shot", host);
   if (!body || !img) return;
-  const vw = Number(body.dataset.vw) || 1, vh = Number(body.dataset.vh) || 1;
+  const cx = Number(body.dataset.cx) || 0, cy = Number(body.dataset.cy) || 0;
+  const cw = Number(body.dataset.cw) || 1, ch = Number(body.dataset.ch) || 1;
+  const clamp01 = (n) => Math.min(1, Math.max(0, n));
   const at = (ev) => {
     const r = img.getBoundingClientRect();
-    const fx = r.width ? Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)) : 0;
-    const fy = r.height ? Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height)) : 0;
-    return { x: Math.round(fx * vw), y: Math.round(fy * vh) };
+    const fx = r.width ? clamp01((ev.clientX - r.left) / r.width) : 0;
+    const fy = r.height ? clamp01((ev.clientY - r.top) / r.height) : 0;
+    return { x: Math.round(cx + fx * cw), y: Math.round(cy + fy * ch) };
   };
   let start = null;
   img.addEventListener("pointerdown", (ev) => {
@@ -4149,9 +4157,15 @@ document.addEventListener("click", async (e) => {
       const host = solverHost(a);
       if (!host) break;
       host.hidden = false;
+      host.classList.add("open");
       a.disabled = true;
       await mountSolver(host, a.dataset.id);
       a.disabled = false;
+      break;
+    }
+    case "cap-solve-close": {
+      const host = solverHost(a);
+      if (host) { host.hidden = true; host.classList.remove("open"); host.innerHTML = ""; }
       break;
     }
     case "cap-solve-refresh": {

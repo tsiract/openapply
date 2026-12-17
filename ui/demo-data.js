@@ -533,23 +533,20 @@ export function createDemo() {
    *  so it draws an SVG picture of a challenge the user taps. It never reads or answers the challenge for them. */
   function demoChallenge(c) {
     const isText = c.kind !== "recaptcha";
-    const w = 412, h = 720;
     const cells = ["#7c9ec9", "#c9a87c", "#8fbc8f", "#c98f8f", "#9b8fc9", "#c9c18f", "#8fc9c1", "#c99e8f", "#a8c98f"];
-    const grid = cells.map((fill, i) => `<rect x="${20 + (i % 3) * 124}" y="${190 + Math.floor(i / 3) * 124}" width="120" height="120" rx="8" fill="${fill}"/>`).join("");
+    // Like the server, the picture is the challenge alone (not the whole screen) and `crop` says where it sits in the
+    // viewport, so the SVG is sized to the crop and a tap maps back through it.
+    const box = isText ? { x: 40, y: 250, width: 332, height: 90 } : { x: 20, y: 190, width: 372, height: 372 };
     const body = isText
-      ? `<text x="206" y="300" text-anchor="middle" font-family="monospace" font-size="34" fill="#2a2a2a" transform="skewX(-8)">Gra7f Yx2</text>`
-      : grid;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`
-      + `<rect width="${w}" height="${h}" fill="#ffffff"/>`
-      + `<rect x="16" y="16" width="380" height="60" rx="8" fill="#f1f3f4"/>`
-      + `<text x="34" y="52" font-family="system-ui" font-size="15" fill="#5f6368">${isText ? "Type the text you see" : "Select all images below, then send"}</text>`
+      ? `<text x="${box.width / 2}" y="${box.height / 2 + 12}" text-anchor="middle" font-family="monospace" font-size="34" fill="#2a2a2a" transform="skewX(-8)">Gra7f Yx2</text>`
+      : cells.map((fill, i) => `<rect x="${(i % 3) * 124}" y="${Math.floor(i / 3) * 124}" width="120" height="120" rx="8" fill="${fill}"/>`).join("");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${box.width}" height="${box.height}" viewBox="0 0 ${box.width} ${box.height}">`
+      + `<rect width="${box.width}" height="${box.height}" fill="#ffffff"/>`
       + body
-      + `<rect x="20" y="600" width="180" height="44" rx="8" fill="#1a73e8"/>`
-      + `<text x="110" y="628" text-anchor="middle" font-family="system-ui" font-size="15" fill="#ffffff">Send</text></svg>`;
+      + `</svg>`;
     return {
       jobId: c.jobId, kind: c.kind, url: c.url, mode: isText ? "text" : "point",
-      image: btoa(svg), mediaType: "image/svg+xml", viewport: { width: w, height: h },
-      box: isText ? { x: 40, y: 250, width: 332, height: 90 } : { x: 20, y: 190, width: 372, height: 372 },
+      image: btoa(svg), mediaType: "image/svg+xml", viewport: { width: 412, height: 720 }, crop: box,
       hint: isText ? "Type the characters, then tap Send." : "Tap each picture the challenge asks for, then tap Send.",
     };
   }

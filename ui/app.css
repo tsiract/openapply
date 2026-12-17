@@ -1145,15 +1145,27 @@ textarea.letter-edit { min-height: 320px; padding: 16px 18px; font: 15px/1.6 var
 .lesson-src { margin: 4px 0 0; font-size: 12.5px; }
 .panel-contact { margin: 0 0 6px; font-size: 13px; color: var(--ink-2); }
 
-/* ---- captcha solver: the Mac's browser as a tappable picture (phone PWA) ---- */
+/* ---- captcha solver: the challenge alone, shot from the Mac, tappable on the phone (PWA) ---- */
 .solver { margin-top: 14px; }
-.solve { display: grid; gap: 8px; }
-.solve .hint { margin: 0; font-size: 12.5px; color: var(--ink-3); }
+/* While solving, the solver is a full-screen sheet pinned to the top of the viewport. It is opaque, so iOS Safari's
+   translucent (blurred) status bar and toolbar never show the page through it, and the safe-area insets keep the
+   controls clear of the notch and the home indicator. 100dvh tracks iOS's collapsing toolbar (100vh would not). */
+.solver.open {
+  position: fixed; top: 0; left: 0; right: 0; margin: 0; z-index: 70;
+  height: 100vh; height: 100dvh;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+  padding: calc(env(safe-area-inset-top, 0px) + 12px) 14px calc(env(safe-area-inset-bottom, 0px) + 14px);
+  overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+}
+.solve { display: grid; gap: 10px; }
+.solve-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.solve-lede { min-width: 0; }
+.solve-hero .hint { margin: 2px 0 0; font-size: 12.5px; color: var(--ink-3); }
 .solve .hint.bad { color: var(--danger); }
-.solve-stage { position: relative; line-height: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); }
-.solve-shot { display: block; width: 100%; height: auto; touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; }
-.solve-box { position: absolute; pointer-events: none; border: 2px solid var(--accent); border-radius: 4px; box-shadow: 0 0 0 9999px rgb(15 107 79 / .14); }
+.solve-stage { line-height: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); }
+.solve-shot { display: block; width: 100%; height: auto; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; cursor: crosshair; }
 .solve-row { display: flex; gap: 8px; }
-.solve-row .input { flex: 1; min-width: 0; }
+.solve-row .input { flex: 1; min-width: 0; font-size: 16px; } /* 16px stops iOS Safari zooming the page on focus */
 .solve-status { align-self: center; font-size: 12.5px; }
 .solve-status.bad { color: var(--danger); }

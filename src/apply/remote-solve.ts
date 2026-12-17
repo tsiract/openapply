@@ -12,8 +12,9 @@ import { primaryKind, setCaptchaStatus } from "../captchas.js";
  *
  * The screenshot captures composited pixels, so it includes Google's reCAPTCHA even though it renders in a
  * cross-origin iframe. Input events are not restricted by the same-origin policy, so a click at a page coordinate
- * lands in that iframe. Coordinates are viewport CSS px (the same space as page.mouse), which is why the picture is
- * the viewport and the client works in fractions of it.
+ * lands in that iframe. Only the challenge itself is shot (not the whole screen); `crop` records where that picture
+ * sits in the viewport, and the client works in fractions of it and maps a tap back through `crop`. Coordinates are
+ * viewport CSS px, the same space as page.mouse.
  */
 
 export type SolveMode = "point" | "text";
@@ -28,13 +29,14 @@ export interface ChallengeShot {
   url: string;
   /** point: tap cells / drag a slider. text: type the answer. */
   mode: SolveMode;
-  /** base64 JPEG of the browser viewport, as it looks right now. */
+  /** base64 JPEG of just the challenge, as it looks right now. */
   image: string;
   mediaType: "image/jpeg";
-  /** The viewport in CSS px; a tap at fraction (fx, fy) becomes (fx * width, fy * height). */
+  /** The viewport in CSS px, for reference; taps map through `crop`, not this. */
   viewport: { width: number; height: number };
-  /** Where the challenge sits in the viewport, to highlight it. Absent for a whole-page wall (Cloudflare). */
-  box?: SolveBox;
+  /** Where the picture sits in the viewport: a tap at fraction (fx, fy) maps to
+   *  (crop.x + fx * crop.width, crop.y + fy * crop.height). It is the whole viewport for a whole-page wall. */
+  crop: SolveBox;
   /** One line telling the user what to do. */
   hint: string;
 }
@@ -150,7 +152,7 @@ const FRAME_RULES: Array<[string, RegExp]> = [
   ["turnstile", /challenges\.cloudflare\.com/],
 ];
 
-interface ChallengeTarget { element: ElementHandle | null; frame?: SolveFrame; mode: SolveMode; box?: SolveBox }
+interface ChallengeTarget { element: ElementHandle | null; frame?: SolveFrame; mode: SolveMode }
 
 /**
  * The interactive challenge's iframe, its frame (for typing/verify), and whether it takes text. The bframe — the
@@ -172,8 +174,7 @@ async function locateChallenge(page: Page): Promise<ChallengeTarget> {
   }
   if (!best) return { element: null, mode: "point" };
   const hasText = await best.frame.evaluate(() => !!document.querySelector('input[type="text"], input[type="email"], input[type="tel"], textarea, [contenteditable="true"]')).catch(() => false);
-  const box = await best.element.boundingBox().catch(() => null);
-  return { element: best.element, frame: best.frame as unknown as SolveFrame, mode: hasText ? "text" : "point", box: box ?? undefined };
+  return { element: best.element, frame: best.frame as unknown as SolveFrame, mode: hasText ? "text" : "point" };
 }
 
 /** The hint the phone shows above the picture. */
@@ -192,17 +193,27 @@ export async function captureChallenge(jobId: string): Promise<ChallengeShot> {
   if (!page) throw new Error("No browser is open for this job. Reopen the form, then try again.");
   const state = await detectCaptcha(page);
   if (!state.interactive) throw new Error("No interactive challenge is on the page right now.");
-  const target = await locateChallenge(page);
-  if (target.element) await target.element.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
-  const shot = await page.screenshot({ type: "jpeg", quality: 80 }).catch(() => undefined);
-  if (!shot) throw new Error("The browser did not return a screenshot. Is its window still open?");
   const viewport = page.viewportSize() ?? await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => ({ width: 1280, height: 900 }));
-  const box = target.element ? await target.element.boundingBox().catch(() => null) : null;
+  const target = await locateChallenge(page);
+  // Shoot just the challenge, not the whole screen: the phone shows a picture of the widget alone, and a tap on it
+  // maps back into the viewport through `crop`. `element.screenshot` composites cross-origin iframes like the rest.
+  let shot: Buffer | undefined;
+  let crop: SolveBox = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+  if (target.element) {
+    await target.element.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+    const rect = await target.element.boundingBox().catch(() => null);
+    if (rect && rect.width >= 1 && rect.height >= 1) {
+      const elShot = await target.element.screenshot({ type: "jpeg", quality: 80 }).catch(() => undefined);
+      if (elShot) { shot = elShot; crop = { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }; }
+    }
+  }
+  // A whole-page wall (Cloudflare) has no iframe to shoot, so the picture is the viewport itself.
+  if (!shot) shot = await page.screenshot({ type: "jpeg", quality: 80 }).catch(() => undefined);
+  if (!shot) throw new Error("The browser did not return a screenshot. Is its window still open?");
   try { setCaptchaStatus(jobId, "solving"); } catch { /* not in the revisit list: still solvable */ }
   return {
     jobId, kind: primaryKind(state.kinds), url: page.url(), mode: target.mode,
-    image: shot.toString("base64"), mediaType: "image/jpeg", viewport,
-    ...(box ? { box } : {}), hint: hintFor(target.mode),
+    image: shot.toString("base64"), mediaType: "image/jpeg", viewport, crop, hint: hintFor(target.mode),
   };
 }
 

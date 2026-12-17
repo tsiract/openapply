@@ -148,7 +148,7 @@ before(async () => {
           validateActions,
           captureChallenge: async (id: string) => {
             if (captureFails) throw new Error("No browser is open for this job. Reopen the form, then try again.");
-            return { jobId: id, kind: "recaptcha", mode: "point", image: "QUFB", mediaType: "image/jpeg", viewport: { width: 1280, height: 900 }, hint: "tap" };
+            return { jobId: id, kind: "recaptcha", mode: "point", image: "QUFB", mediaType: "image/jpeg", viewport: { width: 1280, height: 900 }, crop: { x: 10, y: 20, width: 320, height: 200 }, hint: "tap" };
           },
           applySolveActions: async (id: string, actions: unknown) => {
             if (applyFails) throw new Error("No browser is open for this job. Reopen the form, then try again.");
@@ -173,6 +173,7 @@ test("GET /api/captchas/:jobId/challenge returns the screenshot to tap on", asyn
   assert.equal(r.status, 200);
   assert.equal(r.body.challenge.kind, "recaptcha");
   assert.equal(r.body.challenge.viewport.width, 1280);
+  assert.deepEqual(r.body.challenge.crop, { x: 10, y: 20, width: 320, height: 200 });
   assert.equal(r.body.challenge.image, "QUFB");
 });
 
