@@ -82,7 +82,7 @@ const holder = (home: string, ms: number, setFlag: boolean) => child(home, `impo
   setTimeout(() => { ${setFlag ? `d.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('slug_names_v3', 'x')");` : ""} d.exec("COMMIT"); }, ${ms});`, "locked");
 const open = (home: string) => child(home, `const db = await import(${JSON.stringify(dbSrc)});
   try { db.getDb(); console.log(JSON.stringify({ ok: true, name: db.getJob(${JSON.stringify(MITEK)})?.company, done: db.kvGet("slug_names_v3") !== undefined })); }
-  catch (e) { console.log(JSON.stringify({ ok: false, error: e.message })); }`).exit.then(s => JSON.parse(s.trim().split("\n").pop()!));
+  catch (e) { console.log(JSON.stringify({ ok: false, error: e.message })); }`).exit.then(s => JSON.parse(s.trim().split("\n").filter(l => l.trim().startsWith("{")).pop()!));
 
 test("opening the database while another process holds the write lock never fails: the name repair waits for a later open", async () => {
   const home = await unrepaired();

@@ -40,6 +40,7 @@ const ICON = {
   pen: '<svg viewBox="0 0 20 20"><path d="M12.8 3.7l3.5 3.5L7.5 16H4v-3.5z"/><path d="M11 5.5l3.5 3.5"/></svg>',
   more: '<svg viewBox="0 0 20 20"><circle cx="4.5" cy="10" r="1.3"/><circle cx="10" cy="10" r="1.3"/><circle cx="15.5" cy="10" r="1.3"/></svg>',
   target: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="3.6"/><circle cx="10" cy="10" r=".6"/></svg>',
+  gear: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.8v2.1M10 15.1v2.1M2.8 10h2.1M15.1 10h2.1M4.9 4.9l1.5 1.5M13.6 13.6l1.5 1.5M4.9 15.1l1.5-1.5M13.6 6.4l1.5-1.5"/></svg>',
 };
 const icon = (k) => raw(ICON[k]);
 
@@ -60,11 +61,11 @@ const S = {
   drawer: null,
   syncing: false,
   cache: new Map(),
-  ask: { status: null, threads: new Map() }, // GET /api/ask, and one conversation per job (kept until the page reloads)
+  ask: { status: null, config: null, threads: new Map() }, // GET /api/ask, the AI settings, and one conversation per job (kept until the page reloads)
   packSaves: new Map(), // jobId -> the pack save chain still queued or in flight
   packFailed: new Map(), // jobId -> { error, answers, coverLetter }: edits whose save failed after their drawer closed
   mf: { q: "", remote: false, days: "", applied: false },
-  sf: { q: "", location: "", remote: false, anywhere: false, days: "", min: "", sort: "best", interns: false, offset: 0 }, // remote/anywhere: the place toggle; min: lowest match score shown // q: the last keywords, restored with the location on return
+  sf: { q: "", location: "", remote: false, anywhere: false, eu: false, days: "", min: "", sort: "best", interns: false, offset: 0 }, // remote/anywhere: the place toggle; eu: EU/EEA only; min: lowest match score shown // q: the last keywords, restored with the location on return
   pipeFilter: null,
   pf: { q: "", kind: "", sort: "", stale: "show" }, // Pipeline list controls: text filter, In progress kind, sort, may-be-closed postings
   reviewItems: [],
@@ -79,6 +80,7 @@ const S = {
   askCard: null, // the card whose Ask panel is open: "strategy:<company>" or "outreach:<id>"
   browser: null, // { up, port }: whether the fill browser (where filled forms are held) answers
   todos: [], // /api/todos: answers only the user can write, one entry per question across saved and drafted packs
+  captchaPending: 0, // /api/captchas: how many challenges wait on the user
 };
 let demo = null;
 
@@ -120,10 +122,11 @@ async function jobDetail(id, fresh = false) {
 }
 
 async function refreshGlobals() {
-  const [stats, fu, prof, out, br, td] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach"), get("/api/browser"), get("/api/todos")]);
+  const [stats, fu, prof, out, br, td, cap] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach"), get("/api/browser"), get("/api/todos"), get("/api/captchas?status=pending")]);
   if (stats.status === "fulfilled" && stats.value) S.stats = stats.value;
   S.browser = br.status === "fulfilled" ? br.value : null;
   if (td.status === "fulfilled" && Array.isArray(td.value)) S.todos = td.value;
+  S.captchaPending = cap.status === "fulfilled" ? (cap.value?.pending || 0) : 0;
   S.followups = fu.status === "fulfilled" && Array.isArray(fu.value) ? fu.value : [];
   S.drafts = out.status === "fulfilled" && Array.isArray(out.value) ? out.value.filter((o) => o.status === "draft") : [];
   if (prof.status === "fulfilled" && prof.value) S.profileData = prof.value;
@@ -277,6 +280,8 @@ const NAV = [
   ["pipeline", "Pipeline", "p", "columns"],
   ["search", "Search", "s", "search", "in-more"],
   ["profile", "Profile", "f", "user", "in-more"],
+  ["settings", "Settings", "e", "gear", "in-more"],
+  ["captchas", "Captchas", "c", "warn", "in-more"],
 ];
 const MORE = NAV.filter((n) => n[4] === "in-more");
 
@@ -289,6 +294,7 @@ function renderChrome() {
     if (name === "review" && filled > 0) return html`<span class="count hot" aria-label="${filled} waiting">${filled}</span>`;
     if (name === "outreach" && due > 0) return html`<span class="count" aria-label="${due} outreach to handle">${due}</span>`;
     if (name === "answers" && todoCount() > 0) return html`<span class="count" aria-label="${todoCount()} answers to write">${todoCount()}</span>`;
+    if (name === "captchas" && S.captchaPending > 0) return html`<span class="count hot" aria-label="${S.captchaPending} challenges to clear">${S.captchaPending}</span>`;
     return "";
   };
   $("#nav").innerHTML = String(html`${NAV.map(([name, label, key, ic, cls, shortLabel]) => html`
@@ -337,7 +343,7 @@ $("#nav").addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#mo
 // router
 
 const view = $("#view");
-const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile };
+const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile, settings: viewSettings, captchas: viewCaptchas };
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -771,16 +777,19 @@ function setupSteps(setup) {
     { required: true, done: !!setup.profile?.hasResume, t: "Add your résumé", d: "Every tailored résumé is checked against it.", href: "#/profile?resume=1", go: "Add" },
     { required: true, done: !missing, t: "Fill in your profile", d: missing ? `${plural(missing, "thing")} missing, like work authorization and the roles you want.` : "Done.", href: "#/profile", go: "Open profile" },
     { required: true, done: (setup.index?.open || 0) > 0, t: "Load open roles", d: setup.index?.open ? `${fmtN(setup.index.open)} open roles loaded.` : "Pulls open roles from public company job boards. Takes a few minutes.", sync: true },
-    { required: false, done: !!setup.agent?.connected, t: "Connect your AI agent", d: setup.agent?.connected ? "Your agent has checked in." : "Run this once in a terminal to add OpenApply to Claude Code, then ask your agent to get started.", cmd: setup.agent?.command },
+    { required: false, done: !!setup.agent?.connected, t: "Connect your AI agent", d: setup.agent?.connected ? "Your agent has checked in." : "Add OpenApply to your agent in a terminal, then ask it to get started.", cmds: setup.agent?.agents || [] },
+    { required: false, done: !!S.ask.status?.available, t: "Turn on AI (Ask & Draft)", d: S.ask.status?.available ? `Ready: ${S.ask.status.label}.` : "Optional. Powers the Ask panel and AI drafting. Pick Claude Code, TraeCode, or an API key.", href: "#/profile?ai=1", go: "Set up" },
   ];
 }
+/** One agent's connect command (or JSON snippet) with a Copy button. */
+const setupCmd = (a) => html`<div class="setup-cmd"><span class="muted">${a.name}</span><code>${a.command || a.json}</code><button type="button" class="btn sm ghost" data-action="copy" data-text="${a.command || a.json}" data-msg="Command copied. Paste it in a terminal.">Copy</button></div>`;
 function setupCard(setup) {
   const steps = setupSteps(setup);
   return html`<section class="card panel setup" aria-labelledby="setup-h"><h3 id="setup-h">Get set up</h3>
     <ol class="checklist">${steps.map((c) => html`<li class="${c.done ? "done-t" : ""}">
       <span class="box ${c.done ? "is-done" : "is-due"}" role="img" aria-label="${c.done ? "Done" : "To do"}">${c.done ? icon("tick") : ""}</span>
       <div><div class="t">${c.t}</div><div class="d">${c.d}</div>
-        ${!c.done && c.cmd && html`<div class="setup-cmd"><code>${c.cmd}</code><button type="button" class="btn sm ghost" data-action="copy" data-text="${c.cmd}" data-msg="Command copied. Paste it in a terminal.">Copy</button></div>`}</div>
+        ${!c.done && (c.cmds?.length ? c.cmds.map(setupCmd) : c.cmd ? setupCmd({ name: "", command: c.cmd }) : "")}</div>
       ${c.done ? html`<span></span>` : c.sync ? html`<button class="btn sm" data-action="sync" ${S.syncing ? "disabled" : ""}>${S.syncing ? raw('<span class="spin"></span> Syncing') : html`${icon("sync")} Sync now`}</button>`
         : c.go ? html`<a class="go" href="${c.href}">${c.go}</a>` : html`<span></span>`}
     </li>`)}</ol></section>`;
@@ -1401,6 +1410,7 @@ async function viewSearch(append = false) {
           <button type="button" aria-pressed="${f.anywhere && !f.remote}" data-action="sf-remote" data-v="any">Anywhere</button>
           <button type="button" aria-pressed="${f.remote}" data-action="sf-remote" data-v="1">Remote</button>
         </div>
+        <button type="button" class="btn ghost sm" aria-pressed="${f.eu}" data-action="sf-eu" title="Only roles located in the EU/EEA (Switzerland, Norway and Iceland too)">EU / EEA</button>
         <label class="sr" for="smin">Lowest match score</label>
         <select class="input" id="smin" data-bind="sf.min" title="Hide roles that match your profile less than this">${[["", "Any score"], ["20", "Score 20+"], ["40", "Score 40+"], ["60", "Score 60+"], ["80", "Score 80+"]].map(([v, l]) => html`<option value="${v}" ${f.min === v ? "selected" : ""}>${l}</option>`)}</select>
         <label class="sr" for="ssort">Sort</label>
@@ -1419,6 +1429,7 @@ async function viewSearch(append = false) {
   if (f.sort && f.sort !== "best") p.set("sort", f.sort);
   if (f.location) p.set("location", f.location);
   if (f.remote) p.set("remote", "1");
+  if (f.eu) p.set("eu", "1");
   if (f.days) p.set("days", f.days);
   let res;
   try { res = await get(`/api/jobs?${p}`); }
@@ -1468,6 +1479,16 @@ function searchTitle(q, f) {
   const where = f.location ? html` in ${f.location}` : f.remote ? ", remote" : "";
   return html`Results for <span style="font-style:italic">${q}</span>${where}`;
 }
+// firstseen.eu-style tags the server derives from the posting: EU/EEA place, visa sponsorship, seniority read from the title.
+function tagChips(t) {
+  if (!t) return "";
+  const chips = [];
+  if (t.eu) chips.push(html`<span class="chip outline" title="Located in the EU/EEA, Switzerland, Norway or Iceland">EU</span>`);
+  if (t.sponsorship === "yes") chips.push(html`<span class="chip outline" title="The posting mentions visa sponsorship">Visa sponsored</span>`);
+  if (t.sponsorship === "no") chips.push(html`<span class="chip outline" title="The posting says sponsorship is not offered">No sponsorship</span>`);
+  if (t.level) chips.push(html`<span class="chip outline" title="Seniority read from the title">${t.level}</span>`);
+  return chips.length ? html` ${chips}` : "";
+}
 function searchRow(j) {
   const app = j.application;
   const sal = salary(j);
@@ -1475,7 +1496,7 @@ function searchRow(j) {
     <div class="c-score">${j.score == null ? "" : scoreRing(j.score)}</div>
     <div class="c-main" style="min-width:0">
       <div class="role"><a href="#" data-action="open-job" data-id="${j.id}">${j.title}</a></div>
-      <div class="sub">${j.company}${j.department ? ` · ${j.department}` : ""} · <span class="muted">${j.ats}</span> ${app ? status(app.status) : ""} ${priorChip(j.priorApplications)}${j.aboveLevel ? html` <span class="chip outline above-level" title="The title is above the highest seniority in your profile targets">Above your level</span>` : ""}</div>
+      <div class="sub">${j.company}${j.department ? ` · ${j.department}` : ""} · <span class="muted">${j.ats}</span> ${app ? status(app.status) : ""} ${priorChip(j.priorApplications)}${tagChips(j.tags)}${j.aboveLevel ? html` <span class="chip outline above-level" title="The title is above the highest seniority in your profile targets">Above your level</span>` : ""}</div>
       <div class="m-line"><span>${locLine(j)}</span>${sal && html`<span>${sal}</span>`}<span>${short(j.postedAt || j.firstSeen)}</span></div>
       ${staleNote(j) && html`<div class="stale-note" style="font-size:12.5px">${staleNote(j)}</div>`}
     </div>
@@ -2302,12 +2323,257 @@ function eeoOptions(k, stored) {
   return list.map((o, i) => (hit ? o === hit : i === 0) ? { label: o, value: stored, on: true } : { label: o, value: o, on: false });
 }
 
+/** Region presets (mirror src/regions.ts): a checked region's countries count as target locations. */
+const REGION_OPTS = [
+  ["europe", "Europe"], ["north-america", "North America"], ["latin-america", "Latin America"],
+  ["asean", "Southeast Asia (ASEAN)"], ["asia", "Asia (East & South)"], ["middle-east", "Middle East"],
+  ["africa", "Africa"], ["oceania", "Oceania (ANZ)"],
+];
+
+const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window && window.isSecureContext;
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+
+/** Ask this browser for a push subscription with the server's VAPID key. Throws a plain reason the user can act on. */
+async function ensurePushSubscription(publicKey) {
+  if (!pushSupported()) throw new Error("Push needs this page over https (Tailscale) in a browser that supports it.");
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") throw new Error("Notifications are blocked. Allow them for this site in your browser, then try again.");
+  const reg = await navigator.serviceWorker.ready;
+  const existing = await reg.pushManager.getSubscription();
+  if (existing) return existing;
+  return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) });
+}
+
+async function viewSettings() {
+  const id = ++S.renderId;
+  paint(id, skeleton(3));
+  let s, p;
+  try { [s, p] = await Promise.all([get("/api/settings"), get("/api/push")]); } catch (e) { return paint(id, errorState(e)); }
+  const mode = s?.applyMode === "direct" ? "direct" : "all";
+  const row = ([val, label, on]) => html`<input type="radio" id="am-${val}" name="applyMode" value="${val}" ${on ? "checked" : ""}><label for="am-${val}">${label}</label>`;
+  const prow = ([val, label, on]) => html`<input type="radio" id="pu-${val}" name="pushEnabled" value="${val}" ${on ? "checked" : ""}><label for="pu-${val}">${label}</label>`;
+  const pushOn = p?.enabled === true;
+  const canPush = pushSupported();
+  paint(id, html`
+    <div class="head"><div><div class="eyebrow">Settings</div><h1 class="title">How OpenApply applies</h1>
+      <p class="lede">Direct forms are the employer's own application page (Greenhouse, Lever, Ashby and the generic filler). Easy Apply is a site-hosted wizard, like LinkedIn's.</p></div></div>
+    <section class="card panel">
+      <h3>Application forms</h3>
+      <p class="help">Saved to <code>ask.json</code> on this machine. It changes what OpenApply fills; it never sends anything.</p>
+      <span class="lbl" id="lb-apply">Which forms to fill</span>
+      <div class="tri" role="radiogroup" aria-labelledby="lb-apply" data-path="applyMode">
+        ${[["direct", "Direct forms only", mode === "direct"], ["all", "Allow Easy Apply too", mode === "all"]].map(row)}
+      </div>
+      <ul class="help">
+        <li><b>Direct forms only</b> — fill the employer's own application form; skip LinkedIn Easy Apply and any other site-hosted wizard everywhere.</li>
+        <li><b>Allow Easy Apply too</b> — also fill LinkedIn's Easy Apply wizard (you still click its final Submit yourself).</li>
+      </ul>
+      <p class="hint" id="settings-msg" role="status" hidden></p>
+    </section>
+    <section class="card panel">
+      <h3>Phone notifications</h3>
+      <p class="help">When a run stops and needs you — a CAPTCHA to clear, a form to review — OpenApply pushes your phone. Saved to <code>ask.json</code>; nothing is sent until a run actually needs you.</p>
+      <span class="lbl" id="lb-push">Push to my phone</span>
+      <div class="tri" role="radiogroup" aria-labelledby="lb-push" data-path="pushEnabled">
+        ${[["on", "On", pushOn], ["off", "Off", !pushOn]].map(prow)}
+      </div>
+      <ul class="help">
+        <li>Needs this page open over <b>https on your Tailnet</b> (for example <code>tailscale serve</code>) and added to your home screen — a browser only allows notifications in a secure context.</li>
+        <li>${p?.subscriptions ? html`<b>${plural(p.subscriptions, "device", "devices")}</b> subscribed.` : "No device is subscribed yet."}${canPush ? "" : " This browser can't subscribe here."}</li>
+      </ul>
+      <div class="chips">
+        <button type="button" class="btn sm" data-action="push-test" ${p?.subscriptions ? "" : "disabled"}>Send a test</button>
+      </div>
+      <p class="hint" id="push-msg" role="status" hidden></p>
+    </section>`);
+  $('.tri[data-path="applyMode"]', view)?.addEventListener("change", async (e) => {
+    const msg = $("#settings-msg");
+    try {
+      await api("PUT", "/api/settings", { applyMode: e.target.value });
+      if (msg) { msg.textContent = e.target.value === "direct" ? "Saved. Easy Apply is off." : "Saved. Easy Apply is allowed."; msg.hidden = false; }
+    } catch (err) {
+      if (msg) { msg.textContent = err.message; msg.hidden = false; }
+    }
+  });
+  $('.tri[data-path="pushEnabled"]', view)?.addEventListener("change", async (e) => {
+    const msg = $("#push-msg");
+    const say = (text, err) => { if (msg) { msg.textContent = text; msg.hidden = false; msg.classList.toggle("bad", !!err); } };
+    if (e.target.value === "on") {
+      try {
+        const local = await ensurePushSubscription(p?.publicKey);
+        await api("POST", "/api/push/subscribe", { subscription: local.toJSON(), label: (navigator.platform || "").slice(0, 40) });
+        await api("PUT", "/api/push", { enabled: true });
+        await viewSettings();
+      } catch (err) {
+        // The setting is not on after all: put the radios back.
+        $$('.tri[data-path="pushEnabled"] input', view).forEach((r) => { r.checked = r.value === "off"; });
+        say(err.message, true);
+      }
+      return;
+    }
+    try {
+      await api("PUT", "/api/push", { enabled: false });
+      const reg = await navigator.serviceWorker.getRegistration?.();
+      const local = await reg?.pushManager.getSubscription();
+      if (local) { await api("POST", "/api/push/unsubscribe", { endpoint: local.endpoint }).catch(() => {}); await local.unsubscribe().catch(() => {}); }
+      await viewSettings();
+    } catch (err) { say(err.message, true); }
+  });
+}
+
+/** The revisit list: challenges a run met and left for the user to clear (src/captchas.ts). OpenApply never solves one. */
+const CAPTCHA_KIND = { recaptcha: "reCAPTCHA", hcaptcha: "hCaptcha", turnstile: "Cloudflare Turnstile", cloudflare: "Cloudflare", other: "Bot check" };
+const captchaKind = (k) => CAPTCHA_KIND[k] || human(k || "other");
+
+async function viewCaptchas() {
+  const id = ++S.renderId;
+  paint(id, skeleton(3));
+  let d;
+  try { d = await get("/api/captchas?status=pending"); } catch (e) { return paint(id, errorState(e)); }
+  S.captchaPending = d?.pending || 0;
+  const rows = d?.captchas || [];
+  const card = (r) => html`<section class="card panel" data-cap="${r.jobId}">
+    <div class="section-head" style="margin-top:0">
+      <div style="min-width:0">
+        <div class="eyebrow">${captchaKind(r.kind)}${r.ats ? ` · ${r.ats}` : ""}</div>
+        <h3 style="margin:2px 0 0">${r.title || "Application"}</h3>
+        <p class="muted" style="margin:2px 0 0">${r.company || "Unknown company"} · seen ${ago(r.lastSeen)}${r.attempts > 1 ? ` · ${plural(r.attempts, "try", "tries")}` : ""}</p>
+      </div>
+      <span class="chip warn">${icon("warn")} Waiting</span>
+    </div>
+    <div class="chips" style="margin-top:12px">
+      <button type="button" class="btn sm primary" data-action="cap-solve" data-id="${r.jobId}">Solve on this phone</button>
+      <button type="button" class="btn sm" data-action="cap-reopen" data-id="${r.jobId}">Reopen the form</button>
+      <button type="button" class="btn sm" data-action="cap-solved" data-id="${r.jobId}">${icon("ok")} I cleared it</button>
+      <button type="button" class="btn sm ghost" data-action="cap-skip" data-id="${r.jobId}">Skip</button>
+      ${r.url && html`<a class="btn sm ghost" href="${r.url}" target="_blank" rel="noopener">Open the page ${icon("ext")}</a>`}
+    </div>
+    <p class="hint" data-cap-msg role="status" hidden></p>
+    <div class="solver" data-solver data-id="${r.jobId}" hidden></div>
+  </section>`;
+  paint(id, html`
+    <div class="head"><div><div class="eyebrow">Captchas</div><h1 class="title">Challenges to clear yourself</h1>
+      <p class="lede">A bot check or login wall stopped a run and left the browser open. OpenApply never answers one for you — but you can clear it from your phone: tap where you would click on your Mac (or drag the slider, or type the text) and those exact taps are replayed in the Mac's browser. Reopen the form here, solve it on the phone, then mark it cleared so the application moves on.</p></div></div>
+    ${rows.length ? html`<div class="stack">${rows.map(card)}</div>`
+      : html`<div class="empty"><h3>Nothing waiting</h3><p>When a CAPTCHA, login wall or bot check stops a run, it lands here so you can come back and clear it yourself.</p></div>`}`);
+}
+
+// ---- solve a challenge from the phone (src/apply/remote-solve.ts) ----
+// The Mac's browser is screenshotted and shown here as a picture. A tap becomes a click at the same page coordinate,
+// a drag becomes a slider drag, typed text is typed into the machine — all replayed in the browser on the Mac. The
+// user makes every move; OpenApply only relays it. A pointer that moves less than this is a tap, not a drag.
+const SOLVE_TAP_PX = 8;
+const solverHost = (a) => { const card = a.closest("[data-cap]"); return card ? $("[data-solver]", card) : null; };
+const shotSrc = (c) => `data:${c.mediaType || "image/jpeg"};base64,${c.image}`;
+
+function solverMarkup(jobId, c) {
+  const vw = c.viewport?.width || 1, vh = c.viewport?.height || 1;
+  // The picture is the challenge alone, shot from the Mac; `crop` is where it sits in the viewport, so a tap on the
+  // picture maps back to a page coordinate. data-c* carries that region to wireSolver.
+  const crop = c.crop || { x: 0, y: 0, width: vw, height: vh };
+  return html`<div class="solve" data-solve-body data-id="${jobId}"
+      data-cx="${crop.x}" data-cy="${crop.y}" data-cw="${crop.width}" data-ch="${crop.height}">
+    <div class="solve-hero">
+      <div class="solve-lede">
+        <div class="eyebrow">Solve on your Mac</div>
+        <p class="hint">${c.hint || "Tap where you would click on your Mac."}</p>
+      </div>
+      <button type="button" class="btn sm ghost" data-action="cap-solve-close" data-id="${jobId}">Close</button>
+    </div>
+    <div class="solve-stage">
+      <img class="solve-shot" src="${shotSrc(c)}" alt="The challenge from your Mac's browser; tap the pictures it asks for" draggable="false">
+    </div>
+    ${c.mode === "text" ? html`<div class="solve-row">
+      <input class="input" data-solve-input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type the answer shown">
+      <button type="button" class="btn sm primary" data-action="cap-solve-text" data-id="${jobId}">Send answer</button>
+    </div>` : ""}
+    <div class="chips">
+      ${c.mode === "text" ? "" : html`<button type="button" class="btn sm primary" data-action="cap-solve-verify" data-id="${jobId}">Verify</button>`}
+      <button type="button" class="btn sm ghost" data-action="cap-solve-refresh" data-id="${jobId}">Refresh image</button>
+      <span class="muted solve-status" data-solve-status role="status"></span>
+    </div>
+  </div>`;
+}
+
+/** Fetch the challenge from the Mac and paint the solver into the card. */
+async function mountSolver(host, jobId) {
+  const body = $("[data-solve-body]", host);
+  if (body) { body.dataset.busy = "1"; const s = $("[data-solve-status]", host); if (s) s.textContent = "Loading the challenge from your Mac…"; }
+  else host.innerHTML = html`<p class="hint">Loading the challenge from your Mac…</p>`;
+  let c;
+  try { c = (await get(`/api/captchas/${enc(jobId)}/challenge`))?.challenge; }
+  catch (e) {
+    host.innerHTML = html`<p class="hint bad">${e.message}</p>
+      <div class="chips" style="margin-top:8px">
+        <button type="button" class="btn sm" data-action="cap-reopen" data-id="${jobId}">Reopen the form</button>
+        <button type="button" class="btn sm ghost" data-action="cap-solve" data-id="${jobId}">Try again</button>
+      </div>`;
+    return;
+  }
+  if (!c) { host.innerHTML = html`<p class="hint">Nothing to solve right now.</p>`; return; }
+  host.innerHTML = solverMarkup(jobId, c);
+  wireSolver(host, jobId);
+}
+
+/** Turn a pointer on the picture into a click or a drag, in viewport CSS px. */
+function wireSolver(host, jobId) {
+  const body = $("[data-solve-body]", host);
+  const img = body && $(".solve-shot", host);
+  if (!body || !img) return;
+  const cx = Number(body.dataset.cx) || 0, cy = Number(body.dataset.cy) || 0;
+  const cw = Number(body.dataset.cw) || 1, ch = Number(body.dataset.ch) || 1;
+  const clamp01 = (n) => Math.min(1, Math.max(0, n));
+  const at = (ev) => {
+    const r = img.getBoundingClientRect();
+    const fx = r.width ? clamp01((ev.clientX - r.left) / r.width) : 0;
+    const fy = r.height ? clamp01((ev.clientY - r.top) / r.height) : 0;
+    return { x: Math.round(cx + fx * cw), y: Math.round(cy + fy * ch) };
+  };
+  let start = null;
+  img.addEventListener("pointerdown", (ev) => {
+    if (body.dataset.busy === "1") return;
+    start = at(ev);
+    try { img.setPointerCapture(ev.pointerId); } catch { /* older Safari */ }
+    ev.preventDefault();
+  });
+  img.addEventListener("pointerup", async (ev) => {
+    if (!start || body.dataset.busy === "1") { start = null; return; }
+    const from = start; start = null;
+    const to = at(ev);
+    const action = Math.hypot(to.x - from.x, to.y - from.y) < SOLVE_TAP_PX
+      ? { kind: "click", x: from.x, y: from.y }
+      : { kind: "drag", x1: from.x, y1: from.y, x2: to.x, y2: to.y };
+    await sendSolve(host, jobId, [action]);
+  });
+  img.addEventListener("pointercancel", () => { start = null; });
+}
+
+/** Send one round of actions and repaint with whatever the Mac's browser shows next. */
+async function sendSolve(host, jobId, actions) {
+  const body = $("[data-solve-body]", host);
+  const status = $("[data-solve-status]", host);
+  if (body) body.dataset.busy = "1";
+  if (status) { status.textContent = "Sending to your Mac…"; status.classList.remove("bad"); }
+  let r;
+  try { r = await post(`/api/captchas/${enc(jobId)}/solve`, { actions }); }
+  catch (e) { if (status) { status.textContent = e.message; status.classList.add("bad"); } if (body) body.dataset.busy = ""; return; }
+  if (r?.cleared) { toast("Cleared. The challenge is gone."); await refreshGlobals(); await VIEWS.captchas(); return; }
+  await mountSolver(host, jobId);
+}
+
 async function viewProfile() {
   const id = ++S.renderId;
   paint(id, skeleton(4));
   let d;
   try { d = await get("/api/profile"); } catch (e) { return paint(id, errorState(e)); }
   S.profileData = d;
+  S.ask.config = S.demo ? null : await get("/api/ask/config").catch(() => null);
   S.profileDirty = false;
   const p = d?.profile || {};
   const t = p.targets || {};
@@ -2352,6 +2618,11 @@ async function viewProfile() {
         <fieldset class="fs"><legend>What you're looking for</legend><p class="help">Drives match scores. Press Enter or comma to add.</p>
           <div class="fgrid">
             ${tags("targets.titles", "Titles", t.titles)}${tags("targets.keywords", "Keywords", t.keywords)}${tags("targets.locations", "Locations", t.locations)}
+            <div class="f full"><span class="lbl" id="lb-targets.regions">Regions</span>
+              <div class="checks" data-path="targets.regions" data-kind="regions" aria-labelledby="lb-targets.regions">
+                ${REGION_OPTS.map(([k, l]) => html`<label class="check"><input type="checkbox" value="${k}" ${(t.regions || []).includes(k) ? "checked" : ""}> ${l}</label>`)}
+              </div><span class="hint">Countries in a checked region count as your target locations, alongside the places above.</span>
+            </div>
             ${tags("targets.seniority", "Seniority", t.seniority)}
             ${tags("targets.allowCompanies", "Always show roles at", t.allowCompanies, "Companies whose other roles still show after you withdraw from one of their roles.")}
             ${text("targets.minSalary", "Minimum salary (USD)", t.minSalary, { type: "number", hint: "Roles that post a lower maximum are ranked down." })}
@@ -2383,9 +2654,52 @@ async function viewProfile() {
         ${S.resumeImported && d?.resume && html`<div class="nudge" role="status"><span class="ic">i</span><div><b>Imported.</b> Check the names, dates and bullets below. If something is off, fix the file and import it again, or ask your agent to correct it.</div></div>`}
         ${d?.resume ? resumePaper(d.resume) : resumeImport()}
       </aside>
-    </div>`);
+    </div>
+    ${S.demo ? "" : askSetupCard()}`);
   S.resumeImported = false;
   if (S.route.params.resume) $("#resume-side")?.scrollIntoView({ block: "start" });
+  if (S.route.params.ai) $("#ai-setup")?.scrollIntoView({ block: "start" });
+}
+
+/**
+ * The Ask/Draft settings, so a provider can be chosen without editing ~/.openapply/ask.json by hand. The saved API
+ * key is never shown: the field is blank and only overwrites when filled. Writes through PUT /api/ask/config.
+ */
+function askSetupCard() {
+  const c = S.ask.config;
+  const st = c?.status;
+  const p = c?.provider || "";
+  const det = c?.detected || {};
+  const opt = (v, l) => html`<option value="${v}" ${p === v ? "selected" : ""}>${l}</option>`;
+  return html`<section class="card panel" id="ai-setup" aria-labelledby="ai-h"><h3 id="ai-h">AI assistant (Ask &amp; Draft)</h3>
+    <p class="muted">${st?.available ? html`Ready: ${st.label}${st.model ? ` (${st.model})` : ""}. Answers are sent to ${st.sendsTo}.` : html`Not set up yet. ${st?.reason || "Pick a provider below."}`}</p>
+    <form id="askForm" class="fgrid">
+      <div class="f"><label for="ai-provider">Provider</label>
+        <select class="input" id="ai-provider">
+          ${opt("", "Automatic (use what's installed)")}
+          ${opt("claude-cli", `Claude Code${det.claude ? " — installed" : ""}`)}
+          ${opt("trae-cli", `TraeCode CLI${det.trae ? " — installed" : ""}`)}
+          ${opt("anthropic", `Claude API${det.anthropicKey ? " — ANTHROPIC_API_KEY set" : ""}`)}
+          ${opt("openai", `OpenAI-compatible${det.openaiKey ? " — OPENAI_API_KEY set" : ""}`)}
+        </select></div>
+      <div class="f"><label for="ai-model">Model</label><input class="input" id="ai-model" value="${c?.model || ""}" placeholder="Default for the provider"></div>
+      <div class="f"><label for="ai-key">API key</label><input class="input" id="ai-key" type="password" value="" autocomplete="off" placeholder="${c?.hasApiKey ? "•••••• saved — leave blank to keep" : "Needed for the Claude/OpenAI API"}"></div>
+      <div class="f"><label for="ai-base">API base URL</label><input class="input" id="ai-base" value="${c?.baseUrl || ""}" placeholder="Optional, e.g. http://localhost:11434/v1"></div>
+      <div class="f full"><button type="submit" class="btn primary sm">Save AI settings</button>
+        ${c?.hasApiKey && html`<button type="button" class="btn sm ghost" data-action="ask-clear-key">Remove saved key</button>`}</div>
+    </form>
+    <p class="hint">Saved to ~/.openapply/ask.json. The local CLIs (Claude Code, TraeCode) need no key. The panel's skills (voice, fact bank, research) are set in the same file.</p>
+  </section>`;
+}
+async function saveAskSettings() {
+  const payload = { provider: $("#ai-provider").value, model: $("#ai-model").value.trim(), baseUrl: $("#ai-base").value.trim() };
+  const key = $("#ai-key").value.trim();
+  if (key) payload.apiKey = key;
+  try { S.ask.config = await api("PUT", "/api/ask/config", payload); }
+  catch (e) { toast(e.message, { err: true }); return; }
+  S.ask.status = S.ask.config.status;
+  toast(S.ask.status.available ? "AI settings saved." : `Saved. ${S.ask.status.reason || "Still not ready."}`);
+  viewProfile();
 }
 /** profileStatus().missing keys: the form's own label and the element to scroll to. */
 const MISSING_FIELD = {
@@ -2466,6 +2780,7 @@ function collectProfile() {
     else if (kind === "num") { if (el.value !== "") set(path, Number(el.value)); }
     else if (kind === "bool") set(path, el.checked);
     else if (kind === "tags") set(path, JSON.parse(el.dataset.values || "[]"));
+    else if (kind === "regions") set(path, $$("input:checked", el).map(x => x.value));
     else if (kind === "tri") { const c = $("input:checked", el); if (c && c.value) set(path, c.value === "yes"); }
   }
   // Saved answers: only the changed ones; a removed or emptied answer goes as null, which deletes it.
@@ -2628,8 +2943,70 @@ const outLimit = (o) => (o && /linkedin/i.test(o.channel) ? LINKEDIN_NOTE_SOFT :
 /** The thread an Ask control or field belongs to, read off its panel. */
 const askKey = (el) => el?.closest?.(".askp")?.dataset.ask;
 function askThread(jobId) {
-  if (!S.ask.threads.has(jobId)) S.ask.threads.set(jobId, { turns: [], draft: "", focus: null, busy: false, ctl: null });
+  if (!S.ask.threads.has(jobId)) S.ask.threads.set(jobId, { turns: [], draft: "", focus: null, busy: false, ctl: null, loaded: false });
   return S.ask.threads.get(jobId);
+}
+
+/** Tokens a thread holds, by the same ~4-chars-per-token estimate the server uses for compaction. */
+const askTokens = (turns) => turns.reduce((n, m) => n + Math.ceil((m.content || "").length / 4), 0);
+/** A token count for display: 340, 1.2k, 24k. */
+const fmtTokens = (n) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+/** Bring a saved thread back into the panel: its turns from the database, once, when the panel first shows. */
+async function askRestore(key) {
+  const t = S.ask.threads.get(key);
+  if (!t || t.loaded) return;
+  t.loaded = true;
+  try {
+    const r = await fetch(`/api/ask/thread?key=${encodeURIComponent(key)}`);
+    if (!r.ok) return;
+    const { session } = await r.json();
+    const msgs = session?.messages;
+    if (!Array.isArray(msgs) || !msgs.length) return;
+    const cur = S.ask.threads.get(key);
+    if (!cur || cur.turns.length || cur.busy) return;
+    const od = isOutKey(key) ? outDraft(key) : null;
+    const out = od ? { id: od.id, limit: outLimit(od), nudge: !!od.nudgeFor, saved: new Set() } : null;
+    cur.turns = msgs.map((m) => (m.role === "assistant" ? { role: "assistant", content: m.content, state: "done", ...(out ? { out } : {}) } : { role: "user", content: m.content }));
+    askRender(key);
+  } catch { /* an older server: no saved threads */ }
+}
+/** Save a thread's turns to the database (fire and forget; a failure just means no restore next visit). */
+function askPersist(key) {
+  const t = S.ask.threads.get(key);
+  if (S.demo || !t) return;
+  const messages = t.turns.filter((m) => m.content && m.state !== "error").map(({ role, content }) => ({ role, content }));
+  if (!messages.length) return;
+  api("PUT", "/api/ask/thread", { key, messages }).catch(() => {});
+}
+/** Forget a thread on the server (the New button). */
+function askClear(key) {
+  if (S.demo) return;
+  api("DELETE", `/api/ask/thread?key=${encodeURIComponent(key)}`).catch(() => {});
+}
+/**
+ * Fold a long thread's older turns into a summary, keeping the recent turns — the standard /compact. Runs by hand from
+ * the header button, and on its own once a reply pushes the thread past the server's threshold (ask.status.compactAt).
+ */
+async function askCompact(key, auto) {
+  const t = S.ask.threads.get(key);
+  if (S.demo || !t || t.busy || t.turns.length < 2) return;
+  const messages = t.turns.filter((m) => m.content && m.state !== "error").map(({ role, content }) => ({ role, content }));
+  if (!messages.length) return;
+  t.busy = true; askRender(key);
+  try {
+    const { messages: packed } = await post("/api/ask/compact", { messages });
+    if (Array.isArray(packed) && packed.length) {
+      const od = isOutKey(key) ? outDraft(key) : null;
+      const out = od ? { id: od.id, limit: outLimit(od), nudge: !!od.nudgeFor, saved: new Set() } : null;
+      t.turns = packed.map((m) => (m.role === "assistant" ? { role: "assistant", content: m.content, state: "done", ...(out ? { out } : {}) } : { role: "user", content: m.content }));
+      askPersist(key);
+    }
+    if (!auto) toast("Compacted: the older turns are now one summary.");
+  } catch (e) {
+    if (!auto) toast(`Could not compact: ${e.message}`);
+  } finally {
+    t.busy = false; askRender(key);
+  }
 }
 
 const mdInline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
@@ -2722,7 +3099,7 @@ function askLog(t, jobId) {
       ${m.state === "streaming" && m.status && html`<p class="ask-meta ask-panel-status" role="status"><span class="ask-wait" aria-hidden="true"><i></i><i></i><i></i></span> ${m.status}</p>`}
       ${m.state === "error" && html`<p class="ask-err">${icon("warn")}<span>${m.error}</span></p>`}
       ${m.state === "stopped" && html`<p class="ask-meta">Stopped.</p>`}
-      ${m.state === "done" && html`<p class="ask-meta">${many(m) && html`<button type="button" class="btn sm" data-action="ask-use-all">Put all in their fields</button>`}<button type="button" class="linkish" data-action="ask-copy" data-i="${i}">Copy reply</button></p>`}</div>`;
+      ${m.state === "done" && html`<p class="ask-meta">${many(m) && html`<button type="button" class="btn sm" data-action="ask-use-all">Put all in their fields</button>`}<button type="button" class="linkish" data-action="ask-copy" data-i="${i}">Copy reply</button>${m.usage && html`<span class="ask-usage" title="Tokens this answer used: ${m.usage.input} in${m.usage.cached ? ` (${m.usage.cached} cached)` : ""}, ${m.usage.output} out">${fmtTokens(m.usage.total)} tokens</span>`}</p>`}</div>`;
   })}`;
 }
 
@@ -2775,6 +3152,8 @@ function askPanel(jobId, pack, card = false) {
   const title = out ? "Ask AI" : "Ask";
   if (!st.available) return html`<section class="dsec askp" ${card ? "" : raw('id="ask"')}><h3>${title}</h3><p class="ask-off">${st.reason}</p></section>`;
   const t = askThread(jobId);
+  if (!t.loaded && !t.busy) askRestore(jobId);
+  const used = t.turns.reduce((n, m) => n + (m.usage?.total || 0), 0);
   const lim = outLimit(out);
   const voice = st.voiceSamples ? ` It also sends ${plural(Math.min(st.voiceSamples, 8), "example")} of how you write, from messages and answers you edited or sent.` : "";
   const facts = st.factBank ? `, your ${st.factBank === 1 ? "fact-bank file" : `${st.factBank} fact-bank files`}` : "";
@@ -2785,7 +3164,7 @@ function askPanel(jobId, pack, card = false) {
     : `Asking sends this posting, your pack${st.about ? ", your resume and your background notes" : " and your resume"} to ${st.sendsTo}.${voice}${st.reads?.length ? ` It can also read ${st.reads.join(" and ")}.` : ""} Nothing in OpenApply is changed.`;
   const placeholder = t.turns.length ? "Ask a follow-up" : out?.nudgeFor ? `What should the nudge say?${lim ? ` Aim for about ${LINKEDIN_NOTE_TARGET} characters, ${lim} at most.` : ""}` : out ? `How should it change?${lim ? ` Drafts aim for about ${LINKEDIN_NOTE_TARGET} characters, ${lim} at most.` : ""}` : card ? "Ask about this card: who someone is, how you know them" : "Ask about this role, your answers, or what to lead with";
   return html`<section class="dsec askp ${out ? "askp-out" : ""}" ${card ? "" : raw('id="ask"')} data-ask="${jobId}">
-    <h3>${title} <span class="aside">${st.label}${st.model ? ` · ${st.model}` : ""}</span>${t.turns.length > 0 && !t.busy && html`<button type="button" class="linkish ask-new" data-action="ask-new">New conversation</button>`}${card && html`<button type="button" class="icon-btn" data-action="ask-card-close" aria-label="Close Ask">${icon("x")}</button>`}</h3>
+    <h3>${title} <span class="aside">${st.label}${st.model ? ` · ${st.model}` : ""}${used ? ` · ${fmtTokens(used)} tokens this chat` : ""}</span>${t.turns.length >= 2 && !t.busy && html`<button type="button" class="linkish ask-compact" data-action="ask-compact" title="Summarize the older turns to save room in this conversation">Compact</button>`}${t.turns.length > 0 && !t.busy && html`<button type="button" class="linkish ask-new" data-action="ask-new">New conversation</button>`}${card && html`<button type="button" class="icon-btn" data-action="ask-card-close" aria-label="Close Ask">${icon("x")}</button>`}</h3>
     <div class="ask-log" data-ask-log aria-live="polite">${askLog(t, jobId)}</div>
     ${!card && t.turns.length === 0 && html`<div class="ask-starters">${(out ? outStarters(out) : askStarters(pack)).map((x) => html`<button type="button" class="ask-chip" data-action="ask-suggest" data-ask="${x.ask}" data-q="${x.q || ""}">${x.label}</button>`)}</div>`}
     <form class="ask-form" data-ask-form>
@@ -2869,6 +3248,8 @@ async function askSend(jobId, text, focus) {
         if (m.text) { turn.content += m.text; askTick(jobId); }
         // the voice panel: a progress line while it grades and rewrites, then the reply with each version swapped for its best
         if (m.status) { turn.status = m.status; askRender(jobId); }
+        // what this answer cost, when the provider reports it, shown under the reply and added to the session total
+        if (m.usage) turn.usage = m.usage;
         if (m.final !== undefined) { Object.assign(turn, { content: m.final, panel: m.panel || [], status: null }); askRender(jobId); }
       }
     }
@@ -2879,6 +3260,11 @@ async function askSend(jobId, text, focus) {
   } finally {
     Object.assign(t, { busy: false, ctl: null });
     askRender(jobId);
+    // a finished answer is saved for the next visit; a long thread is compacted on its own, like /compact
+    if (turn.state === "done") {
+      askPersist(jobId);
+      if (S.ask.status?.compactAt && askTokens(t.turns) > S.ask.status.compactAt) askCompact(jobId, true);
+    }
   }
 }
 
@@ -2903,8 +3289,8 @@ async function askAbout(q) {
 
 /**
  * Ask on a card: opens the Ask panel inside a strategy card ("strategy:<company>") or a Ready to send message
- * ("outreach:<id>"), with a question he can edit before sending. One card panel is open at a time; the thread stays
- * until the page reloads, like a job's.
+ * ("outreach:<id>"), with a question he can edit before sending. One card panel is open at a time; the thread is kept
+ * in the database and comes back on the next visit, like a job's.
  */
 function askCard(key, prompt) {
   if (!key) return;
@@ -3402,7 +3788,7 @@ function zoom(src) {
 }
 
 function shortcuts() {
-  const rows = [[[IS_MAC ? "⌘" : "Ctrl", "K"], "Find anything: people, companies, applications, answers"], [["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "b"], "Scoreboard"], [["g", "r"], "Review"], [["g", "w"], "Answers to write"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["Esc"], "Close panel"]];
+  const rows = [[[IS_MAC ? "⌘" : "Ctrl", "K"], "Find anything: people, companies, applications, answers"], [["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "b"], "Scoreboard"], [["g", "r"], "Review"], [["g", "w"], "Answers to write"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["g", "e"], "Settings"], [["g", "c"], "Captchas"], [["Esc"], "Close panel"]];
   confirmModal({ title: "Keyboard shortcuts", body: html`<dl class="shortcuts">${rows.map(([keys, l]) => html`<dt>${keys.map((k) => html`<kbd>${k}</kbd>`)}</dt><dd>${l}</dd>`)}</dl>`, ok: "Got it", cancel: "Close" });
 }
 
@@ -3498,7 +3884,7 @@ document.addEventListener("keydown", async (e) => {
   const k = e.key;
   if (gPending && Date.now() - gPending < 1200) {
     gPending = 0;
-    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile" };
+    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile", e: "settings", c: "captchas" };
     if (map[k]) { e.preventDefault(); closeDrawer(); go(map[k]); }
     return;
   }
@@ -3560,7 +3946,8 @@ document.addEventListener("click", async (e) => {
     case "ask-about": askAbout(a.dataset.q); break;
     case "ask-unfocus": { const k = askKey(a); if (k) { askThread(k).focus = null; askRender(k, true); } break; }
     case "ask-stop": { const k = askKey(a); if (k) askThread(k).ctl?.abort(); break; }
-    case "ask-new": { const k = askKey(a); if (k) { S.ask.threads.delete(k); askRender(k, true); } break; }
+    case "ask-new": { const k = askKey(a); if (k) { S.ask.threads.delete(k); askClear(k); askRender(k, true); } break; }
+    case "ask-compact": { const k = askKey(a); if (k) askCompact(k, false); break; }
     case "ask-card": if (S.askCard === a.dataset.key && a.dataset.toggle) askCardClose(); else askCard(a.dataset.key, a.dataset.ask); break;
     case "ask-out-use": askOutUse(a); break;
     case "ask-out-fb": askOutFb(a); break;
@@ -3716,6 +4103,7 @@ document.addEventListener("click", async (e) => {
     case "mf-applied": S.mf.applied = !S.mf.applied; a.setAttribute("aria-pressed", String(S.mf.applied)); viewMatches(); break;
     case "mf-remote": S.mf.remote = a.dataset.v === "1"; $$('[data-action="mf-remote"]').forEach((b) => b.setAttribute("aria-pressed", String(b === a))); viewMatches(); break;
     case "sf-remote": S.sf.remote = a.dataset.v === "1"; S.sf.anywhere = a.dataset.v === "any"; $$('[data-action="sf-remote"]').forEach((b) => b.setAttribute("aria-pressed", String(b === a))); viewSearch(); break;
+    case "sf-eu": S.sf.eu = !S.sf.eu; viewSearch(); break;
     case "pf-kind": S.pf.kind = a.dataset.v; viewPipeline(true); break;
     case "sf-sort-score": S.sf.sort = S.sf.sort === "score" ? "best" : "score"; viewSearch(); break;
     case "sf-show": {
@@ -3751,6 +4139,71 @@ document.addEventListener("click", async (e) => {
       break;
     }
     case "profile-reset": S.profileDirty = false; viewProfile(); break;
+    case "ask-clear-key":
+      try { S.ask.config = await api("PUT", "/api/ask/config", { apiKey: "" }); }
+      catch (err) { toast(err.message, { err: true }); break; }
+      S.ask.status = S.ask.config.status;
+      toast("Saved API key removed.");
+      viewProfile();
+      break;
+    case "cap-reopen": {
+      a.disabled = true;
+      try { await post(`/api/captchas/${enc(a.dataset.id)}/reopen`); toast("Reopened the form in the browser. Clear the challenge there, then mark it cleared."); }
+      catch (e) { toast(e.message, { err: true }); a.disabled = false; break; }
+      await refreshGlobals(); await VIEWS.captchas();
+      break;
+    }
+    case "cap-solve": {
+      const host = solverHost(a);
+      if (!host) break;
+      host.hidden = false;
+      host.classList.add("open");
+      a.disabled = true;
+      await mountSolver(host, a.dataset.id);
+      a.disabled = false;
+      break;
+    }
+    case "cap-solve-close": {
+      const host = solverHost(a);
+      if (host) { host.hidden = true; host.classList.remove("open"); host.innerHTML = ""; }
+      break;
+    }
+    case "cap-solve-refresh": {
+      const host = solverHost(a);
+      if (host) await mountSolver(host, a.dataset.id);
+      break;
+    }
+    case "cap-solve-verify": {
+      const host = solverHost(a);
+      if (host) await sendSolve(host, a.dataset.id, [{ kind: "verify" }]);
+      break;
+    }
+    case "cap-solve-text": {
+      const host = solverHost(a);
+      if (!host) break;
+      const value = ($("[data-solve-input]", host)?.value || "").trim();
+      if (!value) { toast("Type the answer first.", { err: true }); break; }
+      await sendSolve(host, a.dataset.id, [{ kind: "text", value }, { kind: "verify" }]);
+      break;
+    }
+    case "cap-solved": case "cap-skip": {
+      const next = act === "cap-solved" ? "solved" : "skipped";
+      try { await post(`/api/captchas/${enc(a.dataset.id)}`, { status: next }); } catch (e) { toast(e.message, { err: true }); break; }
+      toast(next === "solved" ? "Marked cleared. The application can move on." : "Skipped. It stays out of the list.");
+      await refreshGlobals(); await VIEWS.captchas();
+      break;
+    }
+    case "push-test": {
+      const msg = $("#push-msg");
+      a.disabled = true;
+      try {
+        const r = await post("/api/push/test");
+        const text = r?.sent ? "Test sent. Check your phone." : "No device is subscribed yet.";
+        if (msg) { msg.textContent = text; msg.hidden = false; msg.classList.toggle("bad", !r?.sent); }
+      } catch (err) { if (msg) { msg.textContent = err.message; msg.hidden = false; msg.classList.add("bad"); } }
+      a.disabled = false;
+      break;
+    }
   }
   if (e.target.closest("[data-tab]")) { /* handled below */ }
 });
@@ -3873,6 +4326,7 @@ document.addEventListener("focusout", (e) => {
 });
 document.addEventListener("submit", (e) => {
   if (e.target.id === "profileForm") { e.preventDefault(); saveProfile(); }
+  if (e.target.id === "askForm") { e.preventDefault(); saveAskSettings(); }
   if (e.target.id === "warmForm") { e.preventDefault(); logWarmIntro(e.target); }
   if (e.target.id === "resumeImport") { e.preventDefault(); importResume(e.target); }
   if (e.target.id === "searchForm") { e.preventDefault(); const q = $("#sq").value.trim(); S.sf.q = q; go("search", q ? { q } : undefined); }
@@ -4119,6 +4573,12 @@ async function probe() {
   } finally { clearTimeout(timer); }
 }
 
+/** Install as a PWA (and enable push). Needs a secure context: https, or localhost on this machine. */
+function registerSw() {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  navigator.serviceWorker.register("sw.js").catch(() => { /* no PWA here: the dashboard works as a plain page */ });
+}
+
 async function boot() {
   if (qs.has("demo") && qs.get("demo") !== "0") startDemo("forced");
   else {
@@ -4131,6 +4591,7 @@ async function boot() {
     if (!S.stats) startDemo("offline");
   }
   if (!S.demo) { try { S.ask.status = await get("/api/ask"); } catch { /* an older server: no Ask panel */ } }
+  if (!S.demo) registerSw();
   await refreshGlobals();
   window.addEventListener("hashchange", route);
   await route();

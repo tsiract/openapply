@@ -21,7 +21,7 @@ Paid "AI appliers" sell volume. Startup recruiters keep saying volume is the wro
 | Voice guard | Flags AI-cliche phrasing ("I am thrilled", "passionate about", "leverage", "fast-paced environment"...) and generic letters that never name the company. Tailoring uses samples of your own writing. |
 | You write the "why" | "Why this company" questions go back to you (or your saved story) instead of invented enthusiasm. |
 | Approval gate | `fill_application` returns a one-time code and a screenshot. `submit_application` only works with that code (after you said yes) or after you approve that exact fill in the dashboard. Re-filling, re-opening or navigating the form voids an approval, and the agent cannot mark anything approved itself. |
-| No CAPTCHA games | CAPTCHAs and login walls are never solved or bypassed. The run stops and the visible browser stays open for you to finish. |
+| CAPTCHA hand-off | CAPTCHAs and login walls are never solved or bypassed for you. When a challenge appears the run stops, records it under Captchas, and leaves the visible browser open. You clear it yourself — there or from your phone on the local PWA — and OpenApply relays only your own action. |
 | Company intel | Hiring signals from the index (open and new roles by team, seniority mix), why-now inferences from the posting, proof-of-work project ideas, sharp interview questions. |
 | Outreach | Who to contact and how, short-message rules, a log of touches, and weekly follow-up reminders (up to three nudges). OpenApply never scrapes LinkedIn or invents contact details. |
 
@@ -70,7 +70,7 @@ openapply digest [--since <ISO>] [--html <file>] [--text <file>] [--json]  the o
 openapply digest --mark-sent <ISO>  record that a digest was sent (digest-state.json in the data folder), so the next one starts from there
 openapply adoption [--repo owner/name] [--json] [--no-fetch]  for maintainers of a public repo: saves its stars, forks, visitors and clones to adoption.json through your own `gh` login (GitHub drops traffic after 14 days; this keeps every day). Reads GitHub only, collects nothing from anyone's install. The digest shows it as an Adoption line
 openapply scoreboard --init-config [file]  write strategy.json (targets, lead companies, milestones, gate) once; never overwrites
-openapply ui [port]            review dashboard at http://127.0.0.1:4646
+openapply ui [port] [--allow-host <name>]  review dashboard at http://127.0.0.1:4646 (--allow-host accepts a phone's tailnet name)
 openapply mcp                  run the MCP server on stdio
 openapply backup [dir] [--keep n]  consistent copy of the database and your files (default ~/.openapply-backups, keeps 5)
 openapply doctor               check the install
@@ -109,12 +109,13 @@ Both formats export only dated, recorded submissions and their later outcomes, i
 - **Index**: `src/sources/*` fetch each ATS's public JSON API and free feeds; `src/sync.ts` runs them through a 16-way pool into SQLite with FTS5 (`src/db.ts`). Roles that disappear from a board are marked closed. `discover_company` finds and adds any company's board by name (a Workday employer by its myworkdayjobs.com career-site URL).
 - **Matching**: `src/match.ts` scores roles against your target titles, keywords, resume terms, location, remote preference, salary floor and recency, with reasons.
 - **Tailoring**: the MCP server makes no LLM calls. `get_tailoring_brief` hands your agent the posting, your master resume, your voice samples and the rules; the agent writes; `save_application_pack` runs the truth and voice guards and renders one-page PDFs with Chromium.
-- **Ask panel** (optional): each job in the dashboard has an Ask box for questions like "which project should I lead with here?". It uses a model you already have: the `claude` command if Claude Code is installed (your Claude login, no key), else `ANTHROPIC_API_KEY`, else `OPENAI_API_KEY` with `OPENAPPLY_ASK_MODEL` (set `OPENAI_BASE_URL` for any OpenAI-compatible server). It reads the posting, your pack and your resume, sends them to that provider, and changes nothing. With no model set up, the panel stays off. Two ways to give it more about you: write `~/.openapply/about.md` (plain notes on your projects and the details your resume leaves out; sent with every question), and, with the `claude` command, put `{ "connectors": ["granola"] }` in `~/.openapply/ask.json` so it can read your own Granola meeting notes through your Claude account.
+- **Ask panel** (optional): each job in the dashboard has an Ask box for questions like "which project should I lead with here?". It uses a model you already have: the `claude` command if Claude Code is installed (your Claude login, no key), or the `traecli` command if you set `OPENAPPLY_AGENT=trae` (TraeCode CLI, your Trae login, running its `auto` model by default), else `ANTHROPIC_API_KEY`, else `OPENAI_API_KEY` with `OPENAPPLY_ASK_MODEL` (set `OPENAI_BASE_URL` for any OpenAI-compatible server). `OPENAPPLY_AGENT` also drives the dashboard's Draft work, so one switch moves both from `claude` to `traecli`. It reads the posting, your pack and your resume, sends them to that provider, and changes nothing. With no model set up, the panel stays off. Two ways to give it more about you: write `~/.openapply/about.md` (plain notes on your projects and the details your resume leaves out; sent with every question), and, with the `claude` command, put `{ "connectors": ["granola"] }` in `~/.openapply/ask.json` so it can read your own Granola meeting notes through your Claude account. To cut the panel's output tokens, set `OPENAPPLY_TERSE=terse` (tight prose) or `caveman` (telegraphic), or `"terse"` in `ask.json`: a terse-output skill that trims the model's own explanation and never the text you send or the drafted answer inside a fenced block. Each thread is kept between visits — one per job, strategy card or outreach row, stored in the local database — so the conversation is still there when you come back to that card. A thread longer than about 60k tokens is compacted on its own (older turns folded into a short summary, the recent turns kept as written), and the Compact button does it by hand; `OPENAPPLY_COMPACT_AT` moves the threshold. Each answer shows the tokens it used, a local CLI run is stopped after `OPENAPPLY_ASK_TIMEOUT_MS` (default 15 minutes), and a tool call under way is shown while the answer streams.
 - **Company research** (optional): AI drafts of form answers and outreach first look up recent news on the company (funding, launches, customers) and use one or two details, with sources shown under the draft. It uses [Exa](https://exa.ai) when `EXA_API_KEY` (or `exaApiKey` in `ask.json`) is set, else web search through the `claude` command. Results are cached per company in `~/.openapply/research/` for a week (`researchMaxAgeDays`). Turn it off with `{ "research": "off" }` in `ask.json`, or force one source with `"exa"` or `"web"`.
 - **Why-us drafts**: `draft_why_us` (and the dashboard's Draft button beside a why-us TODO) hands the agent the posting, your resume bullets, `profile.proofPoints` and `profile.avoidClaims`, and saves one 60 to 110 word paragraph that ties one company fact to one thing you did. It lands as "Drafted, review": Fill stays locked until you edit it or click Keep it. With no honest link it saves a short stub you must rewrite. Extra guards on these answers: length, names the company, no dashes, no "honestly", no three-item lists, nothing on the avoid list.
 - **Your voice** (optional): `~/.openapply/voice.md` is a plain Markdown guide to how you write. Every drafter gets it whole: the Ask panel, and the outreach, tailoring and why-us briefs your agent reads (`voiceGuide`). Under a heading that starts with "Never", each phrase in double quotes is one you never write; a bullet that opens `Outreach:`, `Answers:` or `Letters:` applies only there. The voice guard flags those in every saved draft, next to a built-in list of things a model writes and a person does not (em dashes in a message, "honestly", "I hope this finds you well", "drive impact", a leftover `[placeholder]`). A drafted form answer is fixed or sent back for one rewrite before you see it. `scripts/voice-eval.ts` scores drafts against messages you really wrote, so a change to the guide can be measured.
 - **Applying**: `src/apply/*` drives a persistent, visible Chromium profile with adapters for Greenhouse, Lever and Ashby plus a generic form filler. Profile basics, files, work authorization, EEO (declined by default) and saved answers are mapped automatically; anything required and unknown comes back as `missing` for your agent to ask you.
 - **Dashboard**: `openapply ui` serves `ui/` and a local JSON API bound to 127.0.0.1 with Host, Origin and header checks.
+- **Phone (PWA)**: the dashboard installs to a phone's home screen. Reach it over your own Tailnet — run `openapply ui --allow-host <your-tailnet-name>` and serve it with `tailscale serve` for https — then turn on **Phone notifications** in Settings. When a run stops and needs you (a challenge to clear, a form to review) OpenApply sends a Web Push to your phone, so you can act without sitting at the machine. Push is VAPID-identified and RFC 8291-encrypted to your subscription; it is off until you enable it.
 - **Scoreboard**: `src/scoreboard.ts` counts only what went out and who answered: warm asks (introductions, referrals and people met in person, each person once; cold notes are counted apart), submitted applications, first conversations, and rounds passed. Rounds come only from logged markers (`log_event` with JSON `round: 2`), never guessed from dates. Targets, lead companies, milestones and the decision gate live in `strategy.json` in the data folder; reads never write it.
 
 State: `~/.openapply/` holds `openapply.db`, `profile.json`, `resume.json`, `packs/<job>/`, `screenshots/`, `browser-profile/`, and `boards.json` for boards you add. Override with `OPENAPPLY_HOME`. Set `OPENAPPLY_HEADLESS=1` to hide the browser (not recommended when applying).
@@ -122,12 +123,19 @@ State: `~/.openapply/` holds `openapply.db`, `profile.json`, `resume.json`, `pac
 ## Your data
 
 - **Where it lives.** Everything stays in `~/.openapply/` (or `OPENAPPLY_HOME`). On macOS and Linux the folder is owner-only (`700`) and files OpenApply writes are `600`; set `OPENAPPLY_KEEP_MODE=1` if another account on your machine must read it. Profile, resume and pack files are written all at once (temp file, then rename), so a crash never leaves half a file.
-- **What leaves your machine.** Job-board reads go to each ATS's public API. An application goes only to the employer's own form, after your approval. Tailoring is done by your own agent's model. The optional Ask panel sends the posting, your pack, your resume, `about.md` and any fact-bank files to the provider you set up. Nothing is sent anywhere else, and there is no telemetry.
+- **What leaves your machine.** Job-board reads go to each ATS's public API. An application goes only to the employer's own form, after your approval. Tailoring is done by your own agent's model. The optional Ask panel sends the posting, your pack, your resume, `about.md` and any fact-bank files to the provider you set up. Phone notifications, if you turn them on, go to your browser's push service (Apple, Google) as an encrypted Web Push to your own subscription. Nothing is sent anywhere else, and there is no telemetry.
 - **Keys.** Prefer `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in your environment over an `apiKey` in `ask.json`.
 - **Backups.** `openapply backup` writes a consistent copy of the database (SQLite `VACUUM INTO`) plus your profile, resume, packs and config to `~/.openapply-backups/<time>/` and keeps the newest 5 (`--keep n`, or `OPENAPPLY_BACKUP_DIR`). The browser profile is left out. To restore, quit the dashboard and agents, move `~/.openapply` aside and copy a backup in its place.
 - **One machine.** The database uses SQLite's WAL mode, which is only safe when every reader and writer runs on the machine that holds the file. Do not open `openapply.db` from a VM, a container mount or a network share while OpenApply runs; use the dashboard, the CLI or the MCP server on that machine instead.
 
 ## Settings
+
+The dashboard has a **Settings** page (`openapply ui` → Settings) for choices you make once and that are kept in `ask.json` in the data folder:
+
+- **Apply mode** (`applyMode`) — `all` (default) or `direct`. `direct` skips site-hosted Easy Apply and other wizard flows, so OpenApply only applies on the employer's own form.
+- **Phone notifications** (`pushEnabled`, `pushSubject`) — off until you turn them on; see **Phone (PWA)** above.
+
+Environment variables (each overrides the same-named choice):
 
 | Variable | What it does |
 |---|---|
@@ -135,11 +143,18 @@ State: `~/.openapply/` holds `openapply.db`, `profile.json`, `resume.json`, `pac
 | `OPENAPPLY_BACKUP_DIR` | Backup folder (default `~/.openapply-backups`) |
 | `OPENAPPLY_KEEP_MODE` | Set to `1` to leave the data folder's permissions alone |
 | `OPENAPPLY_CLAUDE_BIN` | Path to the `claude` command (default: `~/.local/bin/claude` when present, else `claude` on PATH) |
-| `OPENAPPLY_ASK_PROVIDER`, `OPENAPPLY_ASK_MODEL` | Ask panel provider (`claude-cli`, `anthropic`, `openai`) and model |
+| `OPENAPPLY_AGENT` | Which local agent CLI drives Draft and Ask: `claude` (default) or `trae` (TraeCode CLI) |
+| `OPENAPPLY_TRAE_BIN` | Path to the `traecli` command when `OPENAPPLY_AGENT=trae` (default: `~/.local/bin/traecli` when present, else `traecli` on PATH) |
+| `OPENAPPLY_AGENT_MODEL` | Model the agent CLI runs (default `auto` for trae, `sonnet` for claude) |
+| `OPENAPPLY_ASK_PROVIDER`, `OPENAPPLY_ASK_MODEL` | Ask panel provider (`claude-cli`, `trae-cli`, `anthropic`, `openai`) and model |
+| `OPENAPPLY_TERSE` | Terse-output skill on the Ask panel: `terse` (tight prose) or `caveman` (telegraphic), to cut output tokens. Default off; `terse` in `ask.json` wins |
+| `OPENAPPLY_COMPACT_AT` | Ask thread size in tokens at which the panel compacts it on its own: older turns folded to a summary, recent turns kept. Default 60000; `0` turns automatic compaction off (the Compact button still works) |
+| `OPENAPPLY_ASK_TIMEOUT_MS` | How long one local CLI Ask answer (`claude` or `traecli`) may run before it is stopped. Default 900000 (15 minutes) |
 | `OPENAPPLY_BROWSER_PATH` | A Chromium-based browser to fill forms in, instead of Playwright's Chromium |
 | `OPENAPPLY_BROWSER_LAUNCH` | `open` (macOS only): start that browser through LaunchServices, for a dashboard run as a LaunchAgent |
 | `OPENAPPLY_HEADLESS` | `1` hides the browser (not recommended when applying) |
 | `OPENAPPLY_PORT` | Dashboard port (default 4646) |
+| `OPENAPPLY_ALLOW_HOSTS` | Comma-separated Host names the dashboard also accepts (a phone's tailnet name), besides 127.0.0.1 and localhost |
 | `OPENAPPLY_TEX` | A TeX engine path for LaTeX cover letters, or `off` |
 | `OPENAPPLY_INDEX_URL` | An https URL (or file) of a shared index: `sync`, `sync_jobs` and the daily auto-sync load it instead of crawling every board. `sync --live` crawls anyway |
 
@@ -174,7 +189,7 @@ Architecture and module contracts: [ARCHITECTURE.md](ARCHITECTURE.md). Adding a 
 ## Limits
 
 - Employer forms change. Adapters cover the common Greenhouse, Lever and Ashby layouts; other sites use the generic filler and may need you to finish in the browser.
-- Workday roles are searched and read in full, but Workday forms are not filled (each employer needs its own Workday account): apply in your browser and record it. iCIMS and Taleo are not supported. LinkedIn Easy Apply is filled up to LinkedIn's review page, paced like a person; you click Submit yourself.
+- Workday roles are searched and read in full, but Workday forms are not filled (each employer needs its own Workday account): apply in your browser and record it. iCIMS and Taleo are not supported. LinkedIn Easy Apply is filled up to LinkedIn's review page, paced like a person; you click Submit yourself. Set apply mode to `direct` in Settings to skip it.
 - Real submission success pages are inferred from each ATS's known confirmation states; always check the screenshot.
 - The approval gate keeps an agent from submitting what you have not seen; it is not a defense against other software running as you on your own machine.
 - Use it like a person would: a focused list, your own words, your approval on every send.

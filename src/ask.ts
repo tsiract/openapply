@@ -1,17 +1,17 @@
 import { cachedFormQuestions } from "./questions.js";
 import { MATCH_MIN, similarity } from "./apply/fieldmap.js";
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { getApplication, getJob } from "./db.js";
+import { getApplication, getJob, kvDel, kvGetJson, kvSetJson } from "./db.js";
 import { reviewAnswers } from "./review.js";
 import { voiceCheck } from "./truth.js";
 import { voiceFix } from "./voice-guide.js";
 import { getJobFull } from "./details.js";
 import { companyBrief } from "./intel.js";
-import { claudeBin as resolveClaudeBin, home, pkgRoot } from "./paths.js";
+import { agentCli, claudeBin as resolveClaudeBin, ensureHome, home, pkgRoot, traeBin as resolveTraeBin, writeFileAtomic } from "./paths.js";
 import { loadProfile, loadResume } from "./profile.js";
 import { loadStrategy, type StrategyConfig } from "./strategy.js";
 import { loadPack } from "./tailor.js";
@@ -24,14 +24,26 @@ import { VOICE_RULE, voiceBlock, voiceCount } from "./voice.js";
  * The dashboard's Ask panel: a question about one job, answered by a model the user already has.
  *
  * Every provider gets the same thing: a system prompt, the job's materials as one context block, and the chat so
- * far. It returns text as it is written. Three providers:
+ * far. It returns text as it is written. Four providers:
  *   claude-cli  the user's own `claude` command (their Claude login, no key). Also gets read-only OpenApply tools.
+ *   trae-cli    the user's own `traecli` (TraeCode CLI) command, headless `exec`. Read-only OpenApply tools too.
  *   anthropic   the Claude API with an API key.
  *   openai      any OpenAI-compatible chat completions endpoint with an API key (baseUrl can point at a local server).
  * Nothing here writes to the pipeline, a pack or the profile.
  */
-export type AskProviderName = "claude-cli" | "anthropic" | "openai";
+export type AskProviderName = "claude-cli" | "trae-cli" | "anthropic" | "openai";
+/** Terse-output skill appended to the Ask system prompt: off (default), "terse" (tight prose) or "caveman" (telegraphic). */
+export type TerseMode = "off" | "terse" | "caveman";
 export interface AskMessage { role: "user" | "assistant"; content: string }
+/** What one answer cost, when the provider reports it (local CLIs and both APIs). Session totals are summed downstream. */
+export interface AskUsage { provider: AskProviderName; input: number; output: number; total: number; cached?: number }
+/**
+ * A side event a provider raises while it works, delivered through AskRequest.onEvent rather than the text stream so
+ * every consumer that sums chunks into a reply keeps seeing plain strings:
+ *   status  a one-line progress note (a tool call under way), shown while the answer streams and then replaced;
+ *   usage   the token counts for this answer, shown under the reply and added to the session's running total.
+ */
+export interface AskEvent { status?: string; usage?: AskUsage }
 export interface AskConfig {
   provider?: AskProviderName; model?: string; apiKey?: string; baseUrl?: string;
   /** Claude account connectors the claude-cli provider may read from, by name: "granola". Off unless listed. */
@@ -60,6 +72,24 @@ export interface AskConfig {
   exaApiKey?: string;
   /** Days a company's research is reused before it is searched again. Default 7. */
   researchMaxAgeDays?: number;
+  /**
+   * Terse-output skill on the Ask panel, from ask.json `terse` or OPENAPPLY_TERSE: "off" (default), "terse" (tight
+   * prose, no filler) or "caveman" (telegraphic). It trims the model's own explanation and never the text the user
+   * sends (a fenced answer block, a cover-letter line). Saves output tokens, most on the local CLI providers.
+   */
+  terse?: TerseMode;
+  /**
+   * How forms are filled. "direct" fills only the employer's or its ATS's own application form and skips
+   * LinkedIn Easy Apply (and any other site-hosted "easy apply" wizard). Default "all".
+   */
+  applyMode?: "direct" | "all";
+  /**
+   * Phone push (src/pwa.ts): the local server tells the user's phone when a run needs them, over the Tailnet PWA.
+   * Off unless the user turns it on in Settings.
+   */
+  pushEnabled?: boolean;
+  /** The VAPID contact (sub claim) for push; a mailto: or https: URL. Default "mailto:openapply@localhost". */
+  pushSubject?: string;
 }
 export interface AskStatus {
   available: boolean;
@@ -81,11 +111,17 @@ export interface AskStatus {
   voiceSamples?: number;
   /** Where drafts get live company research, when they do. */
   research?: ResearchSource;
+  /** The terse-output skill in force on the panel, when one is on. */
+  terse?: TerseMode;
+  /** The token count at which a thread is compacted on its own; 0 when automatic compaction is off. */
+  compactAt?: number;
 }
 export interface AskDeps {
   spawn?: (cmd: string, args: string[], opts: object) => ChildProcess;
   /** Whether the `claude` command runs (tests). */
   hasClaude?: () => boolean;
+  /** Whether the `traecli` command runs (tests). */
+  hasTrae?: () => boolean;
   env?: NodeJS.ProcessEnv;
   /** Replaces the provider call (tests). */
   stream?: (req: AskRequest) => AsyncIterable<string>;
@@ -101,13 +137,15 @@ export interface AskRequest {
   readDirs?: string[];
   /** Let the claude-cli provider search the web (company research only). */
   webSearch?: boolean;
+  /** Side events (a tool-call status, an answer's token usage), raised while the answer streams. Never replaces the text. */
+  onEvent?: (e: AskEvent) => void;
 }
 
-const PROVIDERS: AskProviderName[] = ["claude-cli", "anthropic", "openai"];
+const PROVIDERS: AskProviderName[] = ["claude-cli", "trae-cli", "anthropic", "openai"];
 export const ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5";
 /** Models that take the server-side refusal fallback (the request is re-run on another model if one declines). */
 const FALLBACK_MODELS = new Set(["claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"]);
-/** OpenApply tools the claude-cli provider may call. All read; anything else is refused by the CLI. */
+/** OpenApply tools the local CLI providers (claude-cli, trae-cli) may call. All read; anything else is refused. */
 export const ASK_TOOLS = ["get_job", "get_application_pack", "search_jobs", "list_applications", "pipeline_summary", "company_brief", "list_outreach"]
   .map(t => `mcp__openapply__${t}`);
 const MAX_POSTING = 14_000;
@@ -126,6 +164,139 @@ export const CONNECTORS: Record<string, { reads: string; tools: string[]; prompt
 };
 const connectorsOf = (config: AskConfig) => config.provider === "claude-cli" ? (config.connectors ?? []).map(c => CONNECTORS[String(c).toLowerCase()]).filter(Boolean) : [];
 
+/**
+ * The terse-output skill, a system-prompt fragment that trims the model's own prose to save output tokens. Both
+ * spare the text the user actually sends (a fenced ```answer block, a cover-letter line): that keeps the full voice.
+ */
+const TERSE_SKILL: Record<Exclude<TerseMode, "off">, string> = {
+  terse: `Output style: terse. Spend few output tokens. Answer first, then the least reasoning that supports it. No opener, no pleasantries, no restating the question, no closing summary, no filler. Short sentences, plain words. This trims your own explanation only: any text the user will send (a fenced \`\`\`answer block, a cover-letter line, a form answer) keeps their full, natural voice and is never compressed.`,
+  caveman: `Output style: caveman. Why use many token when few do trick. Answer first; then noun and verb, articles and filler and pleasantries dropped, no opener, no summary: say only what the answer needs. This shapes your own talk only. Text the user will send (a fenced \`\`\`answer block, a cover-letter line, a form answer) stays full and natural: never caveman the words the user sends.`,
+};
+
+/** Resolve ask.json `terse` or OPENAPPLY_TERSE to a mode; anything unrecognized is "off". */
+export function terseMode(value: unknown): TerseMode {
+  const v = String(value ?? "").trim().toLowerCase();
+  if (["caveman", "mega", "ultra"].includes(v)) return "caveman";
+  if (["terse", "lite", "on", "true", "1", "yes"].includes(v)) return "terse";
+  return "off";
+}
+
+/** The terse-output skill to append to the system prompt, or undefined when off. */
+export const terseSkill = (mode: TerseMode | undefined): string | undefined => mode && mode !== "off" ? TERSE_SKILL[mode] : undefined;
+
+// ---------------------------------------------------------------------------
+// safeguards: a local CLI answer is bounded in time, and its temp files are cleaned up
+
+/**
+ * How long one local CLI answer may run before it is stopped: OPENAPPLY_ASK_TIMEOUT_MS, default 15 minutes. The API
+ * providers cap their own output (max_tokens), but the `claude`/`traecli` child processes do not, so a hung or
+ * runaway run is killed rather than left holding the panel forever.
+ */
+export const askTimeoutMs = (env: NodeJS.ProcessEnv = process.env): number => {
+  const ms = Number(env.OPENAPPLY_ASK_TIMEOUT_MS);
+  return Number.isFinite(ms) && ms > 0 ? ms : 15 * 60_000;
+};
+
+/** A friendly one-line note for a tool the model is calling, shown as the Ask panel's status line while it works. */
+export function toolStatus(name: string): string {
+  const bare = String(name).replace(/^mcp__openapply__/, "").replace(/^mcp__[a-zA-Z_]+?__/, "");
+  const known: Record<string, string> = {
+    get_job: "Reading the job posting", get_application_pack: "Reading your pack", search_jobs: "Searching your roles",
+    list_applications: "Checking your applications", pipeline_summary: "Checking your pipeline",
+    company_brief: "Reading notes on the company", list_outreach: "Checking your outreach",
+    Read: "Reading a file", Glob: "Listing your files", Grep: "Searching your files", WebSearch: "Searching the web",
+    ToolSearch: "Loading tools", search_meetings: "Searching your meeting notes", get_meetings: "Reading your meeting notes",
+    query_granola_meetings: "Searching your meeting notes", get_meeting_transcript: "Reading a meeting transcript",
+    search_transcripts: "Searching your transcripts", list_meeting_folders: "Listing your meeting folders",
+  };
+  return `${known[bare] ?? `Using ${bare}`}…`;
+}
+
+// ---------------------------------------------------------------------------
+// compaction: one session's older turns folded into a summary, the recent turns kept as written
+
+/**
+ * A rough token count for a string, the usual ~4 characters per token for English prose. Only used to decide when a
+ * thread is worth compacting and how much of it to keep, so it never has to be exact.
+ */
+export const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
+
+/** The tokens a thread holds, by the same rough count. */
+export const threadTokens = (messages: AskMessage[]): number => messages.reduce((n, m) => n + estimateTokens(m.content), 0);
+
+/** Recent turns kept verbatim beside the summary; the mainstream CLIs settle on about this much (~15k tokens). */
+export const KEEP_TOKENS = 15_000;
+
+/**
+ * How many tokens a thread may reach before it is compacted on its own: OPENAPPLY_COMPACT_AT, default 60k. Set it to 0
+ * to switch automatic compaction off (the Compact button still works by hand).
+ */
+export const compactAt = (env: NodeJS.ProcessEnv = process.env): number => {
+  const n = Number(env.OPENAPPLY_COMPACT_AT);
+  return Number.isFinite(n) && n >= 0 ? n : 60_000;
+};
+
+/** The most of an older thread handed to the summarizer, so a very long thread never overruns the model. */
+const COMPACT_SOURCE_CHARS = 400_000;
+
+const COMPACT_SYSTEM = `You compress a long question-and-answer thread into one dense briefing, so the assistant can carry on without the full history. Keep every decision, preference, name, number and constraint that was settled, and anything the user asked the assistant to remember. Drop pleasantries, repetition and anything already superseded. Write plain prose in the user's own terms, no headings and no new questions. Answer with the briefing alone.`;
+
+/**
+ * Fold a long thread's older turns into one summary and keep the recent turns verbatim — the standard /compact:
+ * everything past the last ~15k tokens of turns becomes a short briefing, then the recent turns follow. A thread under
+ * the threshold is returned untouched, and a failed summary leaves the thread alone too.
+ */
+export async function compactMessages(messages: AskMessage[], config: AskRequest["config"], deps: AskDeps = {}): Promise<AskMessage[]> {
+  const at = compactAt(deps.env ?? process.env);
+  if (!at || threadTokens(messages) <= at || messages.length <= 2) return messages;
+  // Walk back from the newest turn, keeping turns until ~KEEP_TOKENS, and land the cut on a user turn to keep alternation.
+  let keep = 0, cut = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const t = estimateTokens(messages[i].content);
+    if (keep && keep + t > KEEP_TOKENS) break;
+    keep += t; cut = i;
+  }
+  if (cut > 0 && messages[cut].role !== "user") cut -= 1;
+  if (cut <= 0) return messages;
+  let older = messages.slice(0, cut).map(m => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n\n");
+  if (older.length > COMPACT_SOURCE_CHARS) older = older.slice(-COMPACT_SOURCE_CHARS);
+  let summary = "";
+  for await (const chunk of run({ config, system: COMPACT_SYSTEM, context: "", messages: [{ role: "user", content: `Conversation so far:\n\n${older}` }] }, deps)) summary += chunk;
+  summary = summary.trim();
+  if (!summary) return messages;
+  return [
+    { role: "user", content: `Summary of our earlier conversation (the full history was folded to save room):\n\n${summary}` },
+    { role: "assistant", content: "Understood — I have that context and we can continue." },
+    ...messages.slice(cut),
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// one Ask thread per job, card or outreach row, kept between visits
+
+/** A saved Ask thread: its turns and when it last changed. Kept in the local database, never sent anywhere. */
+export interface AskSession { messages: AskMessage[]; updatedAt: string }
+
+const THREAD_KEY = "ask.thread.";
+
+/** The saved turns for one thread key ("job:<id>", "strategy:<company>", "outreach:<id>", "nudge:<id>"). */
+export function loadAskThread(key: string): AskSession | undefined {
+  const s = kvGetJson<AskSession>(THREAD_KEY + key);
+  return s && Array.isArray(s.messages) ? s : undefined;
+}
+
+/** Save a thread's turns (a new turn, an edit or a compaction), stamping the time. */
+export function saveAskThread(key: string, messages: AskMessage[]): AskSession {
+  const session: AskSession = { messages, updatedAt: new Date().toISOString() };
+  kvSetJson(THREAD_KEY + key, session);
+  return session;
+}
+
+/** Forget a thread (the New button clears it; a job leaving the board clears its thread with it). */
+export function clearAskThread(key: string): void {
+  kvDel(THREAD_KEY + key);
+}
+
 /** ~/.openapply/about.md: what the user wants every answer to know about them. Plain text, theirs to write. */
 export function aboutUser(): string | undefined {
   const file = join(home(), "about.md");
@@ -135,11 +306,18 @@ export function aboutUser(): string | undefined {
 }
 
 const claudeBin = (env: NodeJS.ProcessEnv) => resolveClaudeBin(env);
+const traeBin = (env: NodeJS.ProcessEnv) => resolveTraeBin(env);
 let claudeFound: boolean | undefined;
+let traeFound: boolean | undefined;
 function hasClaude(deps: AskDeps): boolean {
   if (deps.hasClaude) return deps.hasClaude();
   claudeFound ??= spawnSync(claudeBin(deps.env ?? process.env), ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
   return claudeFound;
+}
+function hasTrae(deps: AskDeps): boolean {
+  if (deps.hasTrae) return deps.hasTrae();
+  traeFound ??= spawnSync(traeBin(deps.env ?? process.env), ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
+  return traeFound;
 }
 
 /** ~/.openapply/ask.json, if the user wrote one: { provider, model, apiKey, baseUrl }. */
@@ -158,28 +336,52 @@ export function fileConfig(): AskConfig {
   } catch { return {}; }
 }
 
+/** Merge a patch into ~/.openapply/ask.json (creating it), leaving every other key — including apiKey — alone. */
+export function saveFileConfig(patch: Record<string, unknown>): AskConfig {
+  const next = { ...fileConfig(), ...patch };
+  writeFileSync(join(home(), "ask.json"), JSON.stringify(next, null, 2) + "\n");
+  return next;
+}
+
+/** How forms get filled (ask.json applyMode): "all" (default) allows Easy Apply; "direct" skips it. */
+export function applyMode(): "direct" | "all" {
+  return fileConfig().applyMode === "direct" ? "direct" : "all";
+}
+
+/** Whether LinkedIn Easy Apply and other site-hosted wizard flows may run. Off when applyMode is "direct". */
+export const easyApplyAllowed = (): boolean => applyMode() !== "direct";
+
 /**
- * Which provider answers. ask.json wins, then OPENAPPLY_ASK_PROVIDER / OPENAPPLY_ASK_MODEL; with neither, the first
- * that can work: the claude command, then ANTHROPIC_API_KEY, then OPENAI_API_KEY.
+ * Which provider answers. ask.json wins, then OPENAPPLY_ASK_PROVIDER / OPENAPPLY_ASK_MODEL; with neither, the CLI
+ * OPENAPPLY_AGENT names first (default claude), then the other local CLI, then ANTHROPIC_API_KEY, then OPENAI_API_KEY.
  */
 export function askConfig(deps: AskDeps = {}): { config?: AskRequest["config"]; reason?: string } {
   const env = deps.env ?? process.env;
   const file = fileConfig();
   const named = file.provider ?? (env.OPENAPPLY_ASK_PROVIDER as AskProviderName | undefined);
-  if (named && !PROVIDERS.includes(named)) return { reason: `Unknown Ask provider "${named}". Use claude-cli, anthropic or openai.` };
+  if (named && !PROVIDERS.includes(named)) return { reason: `Unknown Ask provider "${named}". Use claude-cli, trae-cli, anthropic or openai.` };
   const model = file.model ?? env.OPENAPPLY_ASK_MODEL;
   const key = (p: AskProviderName) => file.apiKey ?? (p === "anthropic" ? env.ANTHROPIC_API_KEY : p === "openai" ? env.OPENAI_API_KEY : undefined);
-  const provider = named ?? (hasClaude(deps) ? "claude-cli" : env.ANTHROPIC_API_KEY ? "anthropic" : env.OPENAI_API_KEY ? "openai" : undefined);
-  if (!provider) return { reason: "Ask needs a model: install Claude Code (the claude command), or set ANTHROPIC_API_KEY or OPENAI_API_KEY, then restart the dashboard." };
+  const order: AskProviderName[] = agentCli(env) === "trae" ? ["trae-cli", "claude-cli"] : ["claude-cli", "trae-cli"];
+  const provider = named ?? order.find(p => (p === "trae-cli" ? hasTrae(deps) : hasClaude(deps)))
+    ?? (env.ANTHROPIC_API_KEY ? "anthropic" : env.OPENAI_API_KEY ? "openai" : undefined);
+  if (!provider) return { reason: "Ask needs a model: install Claude Code (the claude command) or TraeCode CLI (traecli), or set ANTHROPIC_API_KEY or OPENAI_API_KEY, then restart the dashboard." };
+  // The terse-output skill rides along with every provider; off unless ask.json `terse` or OPENAPPLY_TERSE sets it.
+  const terse = terseMode(file.terse ?? env.OPENAPPLY_TERSE);
+  const terseOpt = terse === "off" ? {} : { terse };
   if (provider === "claude-cli") {
     if (!hasClaude(deps)) return { reason: "The claude command was not found. Install Claude Code, or set OPENAPPLY_CLAUDE_BIN to its path." };
-    return { config: { provider, model, connectors: Array.isArray(file.connectors) ? file.connectors : undefined } };
+    return { config: { provider, model, connectors: Array.isArray(file.connectors) ? file.connectors : undefined, ...terseOpt } };
+  }
+  if (provider === "trae-cli") {
+    if (!hasTrae(deps)) return { reason: "The traecli command was not found. Install TraeCode CLI, or set OPENAPPLY_TRAE_BIN to its path." };
+    return { config: { provider, model: model ?? "auto", ...terseOpt } };
   }
   const apiKey = key(provider);
   const baseUrl = file.baseUrl ?? (provider === "openai" ? env.OPENAI_BASE_URL : env.ANTHROPIC_BASE_URL);
   if (!apiKey) return { reason: `Set ${provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"} (or apiKey in ask.json) to use the ${provider} provider.` };
   if (provider === "openai" && !model) return { reason: "Set OPENAPPLY_ASK_MODEL (or model in ask.json) to the OpenAI model to use." };
-  return { config: { provider, model: model ?? (provider === "anthropic" ? ANTHROPIC_DEFAULT_MODEL : undefined), apiKey, baseUrl } };
+  return { config: { provider, model: model ?? (provider === "anthropic" ? ANTHROPIC_DEFAULT_MODEL : undefined), apiKey, baseUrl, ...terseOpt } };
 }
 
 const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
@@ -195,13 +397,58 @@ export function askStatus(deps: AskDeps = {}): AskStatus {
   const fb = fileConfig().factBank;
   const facts = fb === undefined ? 0 : Array.isArray(fb) ? fb.length : 1;
   const { source: research } = researchSource(researchSettings(fileConfig() as Record<string, unknown>, deps.env ?? process.env), provider === "claude-cli");
-  const extra = { ...(voice ? { voiceSamples: voice } : {}), ...(facts ? { factBank: facts } : {}), ...(research ? { research } : {}) };
+  const extra = { ...(voice ? { voiceSamples: voice } : {}), ...(facts ? { factBank: facts } : {}), ...(research ? { research } : {}), ...(config.terse ? { terse: config.terse } : {}), compactAt: compactAt(deps.env ?? process.env) };
   if (provider === "claude-cli") {
     const reads = connectorsOf(config).map(c => c.reads);
     return { available: true, provider, model, label: "Claude Code", sendsTo: "Anthropic, through your Claude login", about, ...(reads.length ? { reads } : {}), ...extra };
   }
+  if (provider === "trae-cli") return { available: true, provider, model, label: "TraeCode CLI", sendsTo: "Trae, through your TraeCode login", about, ...extra };
   if (provider === "anthropic") return { available: true, provider, model, label: "Claude API", sendsTo: baseUrl ? hostOf(baseUrl) : "Anthropic, billed to your API key", about, ...extra };
   return { available: true, provider, model, label: baseUrl ? hostOf(baseUrl) : "OpenAI API", sendsTo: baseUrl ? hostOf(baseUrl) : "OpenAI, billed to your API key", about, ...extra };
+}
+
+/** The Ask settings the dashboard edits, never the API key itself: the file's own values, whether a key is saved, and what is installed. */
+export interface AskConfigView {
+  provider?: AskProviderName; model?: string; baseUrl?: string; hasApiKey: boolean;
+  status: AskStatus;
+  detected: { claude: boolean; trae: boolean; anthropicKey: boolean; openaiKey: boolean };
+}
+
+/** What the dashboard's AI settings card reads: ask.json's own fields (key masked), the live status, and what is detected. */
+export function askConfigView(deps: AskDeps = {}): AskConfigView {
+  const file = fileConfig();
+  const env = deps.env ?? process.env;
+  return {
+    ...(file.provider ? { provider: file.provider } : {}),
+    ...(file.model ? { model: file.model } : {}),
+    ...(file.baseUrl ? { baseUrl: file.baseUrl } : {}),
+    hasApiKey: typeof file.apiKey === "string" && !!file.apiKey,
+    status: askStatus(deps),
+    detected: { claude: hasClaude(deps), trae: hasTrae(deps), anthropicKey: !!env.ANTHROPIC_API_KEY, openaiKey: !!env.OPENAI_API_KEY },
+  };
+}
+
+/**
+ * Merge the dashboard's AI settings into ~/.openapply/ask.json (provider, model, apiKey, baseUrl). A field left out is
+ * untouched; an empty string clears it (provider "" or "auto" falls back to detection). Written atomically.
+ */
+export function saveAskConfig(patch: { provider?: unknown; model?: unknown; apiKey?: unknown; baseUrl?: unknown }, deps: AskDeps = {}): AskConfigView {
+  const next: AskConfig = { ...fileConfig() };
+  if (patch.provider !== undefined) {
+    const p = patch.provider;
+    if (p === "" || p === null || p === "auto") delete next.provider;
+    else if (typeof p === "string" && PROVIDERS.includes(p as AskProviderName)) next.provider = p as AskProviderName;
+    else throw new Error("provider must be one of claude-cli, trae-cli, anthropic, openai");
+  }
+  for (const k of ["model", "apiKey", "baseUrl"] as const) {
+    const v = patch[k];
+    if (v === undefined) continue;
+    if (typeof v !== "string") throw new Error(`${k} must be a string`);
+    if (v.trim()) next[k] = v.trim(); else delete next[k];
+  }
+  ensureHome();
+  writeFileAtomic(join(home(), "ask.json"), JSON.stringify(next, null, 2) + "\n");
+  return askConfigView(deps);
 }
 
 export const ASK_SYSTEM = `You are the Ask panel inside OpenApply, a local job-search dashboard. The user has one job open and is asking you about it.
@@ -499,13 +746,13 @@ export function outreachDraftNotes(text: string, limit: number | undefined): str
 }
 
 /** Redraft one unsent outreach message, as text chunks. Writes nothing; the user saves a version themselves. */
-export async function* askOutreach(id: number, messages: AskMessage[], opts: { signal?: AbortSignal; nudge?: boolean; notes?: boolean } = {}, deps: AskDeps = {}): AsyncIterable<string> {
+export async function* askOutreach(id: number, messages: AskMessage[], opts: { signal?: AbortSignal; nudge?: boolean; notes?: boolean; onEvent?: (e: AskEvent) => void } = {}, deps: AskDeps = {}): AsyncIterable<string> {
   const { config, reason } = askConfig(deps);
   if (!config) throw new Error(reason);
   const { context: base, limit, company } = await askOutreachContext(id, { ...fileConfig(), ...config }, !!opts.nudge);
   const context = base + researchBlock(await outreachResearch(id, company, deps, opts.signal));
   let reply = "";
-  for await (const chunk of run({ config, system: opts.nudge ? NUDGE_ASK_SYSTEM : OUTREACH_ASK_SYSTEM, context, messages, signal: opts.signal }, deps)) {
+  for await (const chunk of run({ config, system: opts.nudge ? NUDGE_ASK_SYSTEM : OUTREACH_ASK_SYSTEM, context, messages, signal: opts.signal, onEvent: opts.onEvent }, deps)) {
     reply += chunk;
     yield chunk;
   }
@@ -552,29 +799,120 @@ async function* claudeCli(req: AskRequest, deps: AskDeps): AsyncIterable<string>
   child.stdin?.end(prompt);
   try {
     let wrote = false, error: string | undefined, sawResult = false;
-    const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
-    for (;;) {
-      const next = await Promise.race([lines.next(), failed]);
-      if (next.done) break;
-      let ev: any;
-      try { ev = JSON.parse(next.value); } catch { continue; }
-      const e = ev?.event;
-      if (ev?.type === "stream_event" && e?.type === "content_block_delta" && e.delta?.type === "text_delta" && e.delta.text) {
-        wrote = true;
-        yield e.delta.text;
-      } else if (ev?.type === "stream_event" && e?.type === "content_block_start" && e.content_block?.type === "text" && wrote) {
-        yield "\n\n"; // a new text block after a tool call
-      } else if (ev?.type === "result") {
-        sawResult = true;
-        if (ev.is_error) error = String(ev.result || ev.subtype || "claude reported an error");
+    // A runaway or hung run is stopped rather than left to hold the panel; the API providers cap their own output.
+    const guard = setTimeout(() => { error = `claude ran longer than ${Math.round(askTimeoutMs(env) / 1000)}s and was stopped`; stop(); }, askTimeoutMs(env));
+    try {
+      const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await Promise.race([lines.next(), failed]);
+        if (next.done) break;
+        let ev: any;
+        try { ev = JSON.parse(next.value); } catch { continue; }
+        const e = ev?.event;
+        if (ev?.type === "stream_event" && e?.type === "content_block_delta" && e.delta?.type === "text_delta" && e.delta.text) {
+          wrote = true;
+          yield e.delta.text;
+        } else if (ev?.type === "stream_event" && e?.type === "content_block_start" && e.content_block?.type === "tool_use") {
+          // The model is calling a tool (an OpenApply read tool, a file read, or a connector): say what, while it runs.
+          req.onEvent?.({ status: toolStatus(String(e.content_block.name ?? "tool")) });
+        } else if (ev?.type === "stream_event" && e?.type === "content_block_start" && e.content_block?.type === "text" && wrote) {
+          yield "\n\n"; // a new text block after a tool call
+        } else if (ev?.type === "result") {
+          sawResult = true;
+          if (ev.is_error) error = String(ev.result || ev.subtype || "claude reported an error");
+          // The result event carries the turn's token counts, cache reads included.
+          const u = ev.usage;
+          if (u && typeof u.input_tokens === "number") {
+            const input = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+            const output = u.output_tokens ?? 0;
+            req.onEvent?.({ usage: { provider: "claude-cli", input, output, total: input + output, ...(u.cache_read_input_tokens ? { cached: u.cache_read_input_tokens } : {}) } });
+          }
+        }
       }
-    }
-    if (req.signal?.aborted) return;
-    if (error) throw new Error(error);
-    if (!sawResult && !wrote) throw new Error(stderr.trim() || "claude ended without an answer");
+      if (req.signal?.aborted) return;
+      if (error) throw new Error(error);
+      if (!sawResult && !wrote) throw new Error(stderr.trim() || "claude ended without an answer");
+    } finally { clearTimeout(guard); }
   } finally {
     req.signal?.removeEventListener("abort", stop);
     if (child.exitCode === null) child.kill("SIGTERM");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// trae-cli (TraeCode CLI, headless `traecli exec`; a fork of the Codex CLI)
+
+async function* traeCli(req: AskRequest, deps: AskDeps): AsyncIterable<string> {
+  const env = deps.env ?? process.env;
+  const dir = join(home(), "runs");
+  mkdirSync(dir, { recursive: true });
+  const last = join(dir, `trae-${process.pid}-${Date.now()}.md`);
+  // traecli has no --system-prompt flag (it inherits the Codex CLI surface), so the system prompt opens the prompt text.
+  const turns = withContext(req.context, req.messages);
+  const prompt = turns.length === 1 ? turns[0].content
+    : `${turns.slice(0, -1).map(m => `${m.role === "user" ? "User" : "You"}: ${m.content}`).join("\n\n")}\n\nUser: ${turns.at(-1)!.content}`;
+  const mcp = join(pkgRoot, "dist", "mcp.js");
+  const args = [
+    "exec", "--json", "-m", req.config.model || "auto",
+    // Ask never changes anything: the read-only sandbox, plus OpenApply's read-only MCP tools below.
+    "--sandbox", "read-only", "--skip-git-repo-check", "-o", last,
+    // traecli inherits the Codex CLI config surface, where -c overrides a setting for this run only: the OpenApply MCP server, limited to the read tools.
+    "-c", `mcp_servers.openapply.command=${JSON.stringify(process.execPath)}`,
+    "-c", `mcp_servers.openapply.args=${JSON.stringify([mcp])}`,
+    "-c", `mcp_servers.openapply.enabled_tools=${JSON.stringify(ASK_TOOLS.map(t => t.replace(/^mcp__openapply__/, "")))}`,
+  ];
+  const child = (deps.spawn ?? nodeSpawn)(traeBin(env), args, { stdio: ["pipe", "pipe", "pipe"], env, cwd: dir });
+  const stop = () => { child.kill("SIGTERM"); };
+  req.signal?.addEventListener("abort", stop, { once: true });
+  let stderr = "";
+  child.stderr?.on("data", d => { stderr = (stderr + d).slice(-2000); });
+  const failed = new Promise<never>((_, fail) => child.once("error", fail));
+  failed.catch(() => {});
+  child.stdin?.end(`${req.system}\n\n${prompt}`);
+  try {
+    let wrote = false, error: string | undefined, sawAny = false;
+    // A runaway or hung run is stopped rather than left to hold the panel; the API providers cap their own output.
+    const guard = setTimeout(() => { error = `traecli ran longer than ${Math.round(askTimeoutMs(env) / 1000)}s and was stopped`; stop(); }, askTimeoutMs(env));
+    try {
+      const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await Promise.race([lines.next(), failed]);
+        if (next.done) break;
+        let ev: any;
+        try { ev = JSON.parse(next.value); } catch { continue; }
+        sawAny = true;
+        const item = ev?.item;
+        // `--json` streams JSONL events; an assistant message arrives whole as an item.completed agent_message.
+        const text = item?.type === "agent_message" ? item.text ?? item.message : undefined;
+        if (typeof text === "string" && text) {
+          if (wrote) yield "\n\n";
+          wrote = true;
+          yield text;
+        } else if (ev?.type === "item.started" && item?.type === "mcp_tool_call") {
+          // The model is calling an OpenApply read tool (or another MCP tool): say which, while it runs.
+          req.onEvent?.({ status: toolStatus(String(item.tool ?? item.name ?? "tool")) });
+        } else if (ev?.type === "turn.completed" && ev.usage) {
+          // The turn's token counts ride on turn.completed when traecli reports them.
+          const u = ev.usage;
+          const input = Number(u.input_tokens ?? 0) + Number(u.cached_input_tokens ?? 0);
+          const output = Number(u.output_tokens ?? 0);
+          if (input || output) req.onEvent?.({ usage: { provider: "trae-cli", input, output, total: input + output, ...(u.cached_input_tokens ? { cached: Number(u.cached_input_tokens) } : {}) } });
+        } else if (ev?.type === "error" && ev.message) error = String(ev.message);
+        else if (ev?.type === "turn.failed") error = String(ev.error?.message ?? "traecli reported an error");
+      }
+      if (req.signal?.aborted) return;
+      if (error) throw new Error(error);
+      // When the events carried no text, the run's final answer is in the -o file.
+      if (!wrote && existsSync(last)) {
+        const text = readFileSync(last, "utf8").trim();
+        if (text) { wrote = true; yield text; }
+      }
+      if (!wrote) throw new Error(stderr.trim() || (sawAny ? "traecli ended without an answer" : "traecli produced no output"));
+    } finally { clearTimeout(guard); }
+  } finally {
+    req.signal?.removeEventListener("abort", stop);
+    if (child.exitCode === null) child.kill("SIGTERM");
+    rmSync(last, { force: true }); // the `-o` scratch file is not left behind
   }
 }
 
@@ -598,6 +936,13 @@ async function* anthropic(req: AskRequest): AsyncIterable<string> {
     if (event.type === "content_block_delta" && event.delta.type === "text_delta") yield event.delta.text;
   }
   const final = await stream.finalMessage();
+  // The final message carries the turn's token counts, cache reads included.
+  const u = final.usage;
+  if (u && typeof u.input_tokens === "number") {
+    const input = u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+    const output = u.output_tokens ?? 0;
+    req.onEvent?.({ usage: { provider: "anthropic", input, output, total: input + output, ...(u.cache_read_input_tokens ? { cached: u.cache_read_input_tokens } : {}) } });
+  }
   if (final.stop_reason === "refusal") yield "\n\n(The model declined to answer this one.)";
   if (final.stop_reason === "max_tokens") yield "\n\n(Cut off at the length limit.)";
 }
@@ -611,7 +956,7 @@ async function* openai(req: AskRequest): AsyncIterable<string> {
     method: "POST",
     signal: req.signal,
     headers: { "content-type": "application/json", authorization: `Bearer ${req.config.apiKey}` },
-    body: JSON.stringify({ model: req.config.model, stream: true, messages: [{ role: "system", content: req.system }, ...withContext(req.context, req.messages)] }),
+    body: JSON.stringify({ model: req.config.model, stream: true, stream_options: { include_usage: true }, messages: [{ role: "system", content: req.system }, ...withContext(req.context, req.messages)] }),
   });
   if (!res.ok || !res.body) {
     let detail = "";
@@ -630,8 +975,15 @@ async function* openai(req: AskRequest): AsyncIterable<string> {
       const data = line.slice(5).trim();
       if (data === "[DONE]") return;
       try {
-        const text = JSON.parse(data)?.choices?.[0]?.delta?.content;
+        const json = JSON.parse(data);
+        const text = json?.choices?.[0]?.delta?.content;
         if (typeof text === "string" && text) yield text;
+        // include_usage puts a final chunk with the turn's totals on the wire, just before [DONE].
+        const u = json?.usage;
+        if (u && typeof u.total_tokens === "number") {
+          const cached = u.prompt_tokens_details?.cached_tokens;
+          req.onEvent?.({ usage: { provider: "openai", input: u.prompt_tokens ?? 0, output: u.completion_tokens ?? 0, total: u.total_tokens, ...(cached ? { cached } : {}) } });
+        }
       } catch { /* keep-alive or partial line */ }
     }
   }
@@ -647,19 +999,30 @@ export function validateMessages(v: unknown): AskMessage[] {
   return (v as AskMessage[]).map(m => ({ role: m.role, content: m.content }));
 }
 
+/**
+ * A stored thread transcript: user and assistant turns, newest last. Looser than validateMessages because a saved
+ * thread may end on the assistant's reply (and it is what /compact folds), so only the shape is checked, not the ends.
+ */
+export function validateThread(v: unknown): AskMessage[] {
+  const ok = Array.isArray(v) && v.length > 0 && v.length <= 200
+    && v.every(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim() && m.content.length <= 60_000);
+  if (!ok) throw new Error("A thread must be a list of user and assistant turns");
+  return (v as AskMessage[]).map(m => ({ role: m.role, content: m.content }));
+}
+
 /** Answer the last user turn about `jobId`, as text chunks. Throws when no provider is set up. */
-export async function* ask(jobId: string, messages: AskMessage[], opts: { focusQuestion?: string; signal?: AbortSignal } = {}, deps: AskDeps = {}): AsyncIterable<string> {
+export async function* ask(jobId: string, messages: AskMessage[], opts: { focusQuestion?: string; signal?: AbortSignal; onEvent?: (e: AskEvent) => void } = {}, deps: AskDeps = {}): AsyncIterable<string> {
   const { config, reason } = askConfig(deps);
   if (!config) throw new Error(reason);
-  yield* run({ config, system: ASK_SYSTEM, context: await askContext(jobId, opts.focusQuestion), messages, signal: opts.signal }, deps);
+  yield* run({ config, system: ASK_SYSTEM, context: await askContext(jobId, opts.focusQuestion), messages, signal: opts.signal, onEvent: opts.onEvent }, deps);
 }
 
 /** Answer the last user turn about one strategy card (the plan's lead company), as text chunks. Writes nothing. */
-export async function* askStrategy(company: string, messages: AskMessage[], opts: { signal?: AbortSignal } = {}, deps: AskDeps = {}): AsyncIterable<string> {
+export async function* askStrategy(company: string, messages: AskMessage[], opts: { signal?: AbortSignal; onEvent?: (e: AskEvent) => void } = {}, deps: AskDeps = {}): AsyncIterable<string> {
   const { config, reason } = askConfig(deps);
   if (!config) throw new Error(reason);
   const { context, readDirs, card, texts, looked } = strategyCard(company);
-  yield* run({ config, system: STRATEGY_ASK_SYSTEM, context, messages, signal: opts.signal, readDirs }, deps);
+  yield* run({ config, system: STRATEGY_ASK_SYSTEM, context, messages, signal: opts.signal, readDirs, onEvent: opts.onEvent }, deps);
   if (opts.signal?.aborted) return;
   const missing = unknownNames(messages.at(-1)!.content, card, texts);
   // One last line, so the user knows which file to add the facts to.
@@ -670,8 +1033,13 @@ export async function* askStrategy(company: string, messages: AskMessage[], opts
 
 /** One provider call (scripts/voice-eval.ts uses it to draft and judge with the user's own setup). */
 export function run(req: AskRequest, deps: AskDeps): AsyncIterable<string> {
+  // The terse-output skill rides on the system prompt, so it reaches every provider the same way (claude-cli's
+  // --system-prompt, trae-cli's prompt text, the SDK/fetch system message) and the text the user sends stays intact.
+  const skill = terseSkill(req.config.terse);
+  if (skill) req = { ...req, system: `${req.system}\n\n${skill}` };
   if (deps.stream) return deps.stream(req);
   if (req.config.provider === "claude-cli") return claudeCli(req, deps);
+  if (req.config.provider === "trae-cli") return traeCli(req, deps);
   if (req.config.provider === "anthropic") return anthropic(req);
   return openai(req);
 }

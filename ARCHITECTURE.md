@@ -222,19 +222,27 @@ export async function* ask(jobId, messages, opts?, deps?): AsyncIterable<string>
 | Provider | Runs | Needs |
 |---|---|---|
 | `claude-cli` | the user's `claude` command, headless (`-p`, stream-json), on their Claude login | Claude Code installed (`OPENAPPLY_CLAUDE_BIN` for another path) |
+| `trae-cli` | the user's `traecli` command (TraeCode CLI), headless (`exec --json`), on their Trae login, `auto` model by default | TraeCode CLI installed and logged in (`OPENAPPLY_TRAE_BIN` for another path) |
 | `anthropic` | the Claude API through `@anthropic-ai/sdk` (loaded only then), default model `claude-opus-5-5` | `ANTHROPIC_API_KEY` |
 | `openai` | `POST <baseUrl>/chat/completions`, streamed, so any OpenAI-compatible endpoint works (a local server too) | `OPENAI_API_KEY` and a model |
 
 - Choice: `~/.openapply/ask.json` (`{ provider, model, apiKey, baseUrl }`), then `OPENAPPLY_ASK_PROVIDER` /
-  `OPENAPPLY_ASK_MODEL`; with neither, the first that can work: the claude command, an Anthropic key, an OpenAI key.
+  `OPENAPPLY_ASK_MODEL`; with neither, `OPENAPPLY_AGENT` picks the local CLI first (default `claude`, or `trae` for
+  TraeCode CLI), then the other local CLI, then an Anthropic key, then an OpenAI key.
   None: the panel says what to set. The key is read on the server and never sent to the page.
 - Context is built by the server, the same for every provider: posting, application status and notes, the pack's
   answers, cover letter and warnings, the master resume, profile targets, story, voice samples and saved answers, and
   the company brief. Contact details, EEO answers and the salary ask are left out. The posting is marked as someone
   else's text, not instructions.
-- Read-only. No provider can write. `claude-cli` also gets seven read tools on the OpenApply MCP server (`ASK_TOOLS`);
-  the CLI's own tools are off (`--tools ""`), user settings and hooks are not loaded (`--setting-sources ""`), and a
-  call to any other OpenApply tool is refused by the CLI. The API providers get no tools.
+- Read-only. No provider can write. The local CLI providers (`claude-cli`, `trae-cli`) also get seven read tools on the
+  OpenApply MCP server (`ASK_TOOLS`): `claude-cli` allows only those via `--allowedTools` with the CLI's own tools off
+  (`--tools ""`) and user settings/hooks not loaded (`--setting-sources ""`); `trae-cli` runs a `read-only` sandbox and
+  names the same tools in `mcp_servers.openapply.enabled_tools`. The API providers get no tools.
+- Terse-output skill (`terse`): `OPENAPPLY_TERSE` (`terse` for tight prose, `caveman` for telegraphic) or `"terse"` in
+  ask.json appends a skill to the system prompt (`TERSE_SKILL`, resolved by `terseMode` in `askConfig`). One seam, so it
+  reaches every provider the same way — `claude-cli`'s `--system-prompt`, `trae-cli`'s prompt text, the SDK/fetch system
+  message — and trims only the model's own explanation: the fenced `answer` block and cover-letter text keep the full
+  voice. Off by default; it saves output tokens, most on the local CLI providers.
 - A reply may hold a fenced `answer` block: the dashboard shows it as a draft card. "Put in answer field" (shown when
   the question was asked from a form question's Ask button) places the text in that field unsaved; it is saved by
   the user like any other edit, through PUT `/api/jobs/:id/pack`, so the fact and voice checks run on it.
@@ -245,7 +253,24 @@ export async function* ask(jobId, messages, opts?, deps?): AsyncIterable<string>
   only). Such a run drops `--strict-mcp-config` so account connectors load, and switches on the CLI's tool search
   because connector tools arrive deferred; the allow-list still refuses every tool not named in it. The connector
   belongs to the user's Claude login: nothing about it is stored by OpenApply or reachable by anyone else.
-- Conversations live in the page (one per job) and are gone on reload. The server keeps nothing.
+- Conversations are kept: one Ask thread per card (key `job:<id>`, `strategy:<company>`, `outreach:<id>`, `nudge:<id>`)
+  is saved in the local database (`ask.thread.*` via `loadAskThread` / `saveAskThread` / `clearAskThread` in `ask.ts`)
+  and served over `GET`/`PUT`/`DELETE /api/ask/thread`. The dashboard restores a thread when its panel first opens and
+  writes it after each answer; the New button clears it. Nothing leaves the machine.
+- Side events, off the text stream: a provider raises progress and cost through `AskRequest.onEvent(e: AskEvent)`
+  (`{ status }` for a tool call under way, `{ usage }` for a turn's token counts), so the text channel stays plain
+  strings and every consumer that sums chunks into a reply is untouched. `http.ts` turns them into JSON lines beside
+  the text; the page shows the status while the answer streams and the token count under it. All four providers report
+  usage: `claude-cli` from the `result` event, `trae-cli` from `turn.completed`, `anthropic` from `finalMessage().usage`,
+  `openai` by asking for `stream_options.include_usage`. `claude-cli`/`trae-cli` raise a status on a tool call
+  (`toolStatus`).
+- Compaction is the standard `/compact`: past `compactAt` tokens (`OPENAPPLY_COMPACT_AT`, default 60k; `0` is off) the
+  older turns are folded into one summary and the recent turns (about `KEEP_TOKENS`, 15k) are kept verbatim
+  (`compactMessages`, `POST /api/ask/compact`). The page compacts on its own when the thread grows past the threshold,
+  and the Compact button does it by hand. A failed or empty summary leaves the thread as it was.
+- Safeguards: a local CLI run is stopped after `askTimeoutMs` (`OPENAPPLY_ASK_TIMEOUT_MS`, default 15 minutes) so a hung
+  `claude`/`traecli` never holds the panel, and `trae-cli`'s `-o` scratch file is removed when the run ends. The API
+  providers cap their own output (`max_tokens`).
 - Asking sends the context to the provider. The panel says which one before the first question.
 
 ### History import/export + duplicate guard

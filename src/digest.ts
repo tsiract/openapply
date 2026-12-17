@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { sqlite } from "./db.js";
 import { adoptionLine, readAdoption, summarizeAdoption, type AdoptionSummary } from "./adoption.js";
 import { nextNudge, onHold } from "./outreach.js";
 import { home, paths, writeFileAtomic } from "./paths.js";
@@ -122,7 +123,7 @@ export function markDigestSent(at: string = new Date().toISOString()): string {
 
 function openReadOnly(file: string): DatabaseSync {
   if (!existsSync(file)) throw new Error(`No OpenApply database at ${file}. Run "openapply init" first.`);
-  return new DatabaseSync(file, { readOnly: true });
+  return new (sqlite().DatabaseSync)(file, { readOnly: true });
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;

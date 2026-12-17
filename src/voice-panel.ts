@@ -17,7 +17,7 @@
  * Grades of a saved message are kept with a hash of its text, so a card shows its grade until the text changes.
  */
 import { createHash } from "node:crypto";
-import { askConfig, askOutreach, askOutreachContext, block, cachedResearchBlock, factBank, fileConfig, outreachResearch, json, messageBlocks, NUDGE_ASK_SYSTEM, outreachDraftNotes, OUTREACH_ASK_SYSTEM, run, type AskDeps, type AskMessage } from "./ask.js";
+import { askConfig, askOutreach, askOutreachContext, block, cachedResearchBlock, factBank, fileConfig, outreachResearch, json, messageBlocks, NUDGE_ASK_SYSTEM, outreachDraftNotes, OUTREACH_ASK_SYSTEM, run, type AskDeps, type AskEvent, type AskMessage } from "./ask.js";
 import { getDb, getJob } from "./db.js";
 import { researchBlock } from "./research.js";
 import { changeKey, lessonsBlock, LESSONS_RULE, loadLessons, proposedFrom, saveProposals, type LessonProposal } from "./lessons.js";
@@ -536,7 +536,7 @@ const askPanelRounds = () => Math.max(0, Math.min(4, Number(fileConfig().askPane
  * while the panel works, then the reply again with each version swapped for its best one and its score on the block.
  * A note to a flagged contact is graded but not rewritten: the contact needs to change first.
  */
-export async function* askOutreachPanel(id: number, messages: AskMessage[], opts: { signal?: AbortSignal; nudge?: boolean } = {}, deps: AskDeps = {}): AsyncIterable<AskPanelEvent> {
+export async function* askOutreachPanel(id: number, messages: AskMessage[], opts: { signal?: AbortSignal; nudge?: boolean; onEvent?: (e: AskEvent) => void } = {}, deps: AskDeps = {}): AsyncIterable<AskPanelEvent> {
   const target: PanelTarget = opts.nudge ? "nudge" : "message";
   let reply = "";
   for await (const chunk of askOutreach(id, messages, { ...opts, notes: false }, deps)) { reply += chunk; yield { text: chunk }; }

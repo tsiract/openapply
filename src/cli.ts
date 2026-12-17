@@ -27,7 +27,7 @@ const HELP = `openapply: free, local job-search agent toolkit
   openapply digest [--since <ISO>] [--html <file>] [--text <file>] [--json]  the overview to mail yourself (reads only): what changed since the last one, what waits on you, nudges due, pipeline counts
   openapply digest --mark-sent <ISO>  record that a digest went out, so the next one starts from there
   openapply adoption [--repo owner/name] [--json] [--no-fetch]  for maintainers: save stars, forks, visitors and clones of your public GitHub repo (needs gh; GitHub drops traffic after 14 days, this keeps it), shown in the digest
-  openapply ui [port]            open the review dashboard (default 4646)
+  openapply ui [port] [--allow-host <name>]  open the review dashboard (default 4646; --allow-host accepts a tailnet name for phones)
   openapply mcp                  run the MCP server on stdio
   openapply backup [dir] [--keep n]  copy the database and your files to ~/.openapply-backups/<time>
   openapply doctor               check the install
@@ -221,8 +221,13 @@ async function main() {
     case "ui": {
       const { startServer } = await import("./server/http.js");
       const port = Number(rest[0]) || Number(process.env.OPENAPPLY_PORT) || 4646;
-      const s = await startServer(port);
+      // A phone on the same Tailnet reaches the dashboard by its tailnet name; list it here (repeatable) so the
+      // DNS-rebinding guard accepts it. OPENAPPLY_ALLOW_HOSTS=a,b does the same from the environment.
+      const allowHosts: string[] = [];
+      for (let i = 0; i < rest.length; i++) if (rest[i] === "--allow-host" && rest[i + 1]) allowHosts.push(rest[i + 1]);
+      const s = await startServer(port, { allowHosts });
       console.log(`OpenApply dashboard: ${s.url}  (Ctrl+C to stop)`);
+      if (allowHosts.length) console.log(`  also reachable at these hosts: ${allowHosts.join(", ")}`);
       // Keeps the index under a day old while the main dashboard runs; previews on other ports leave it alone.
       const { autoSyncWanted, startAutoSync } = await import("./autosync.js");
       if (autoSyncWanted(port)) startAutoSync();
@@ -323,9 +328,15 @@ async function doctor() {
   // Optional pieces: reported, never a failure.
   const note = (msg: string) => console.log(`note  ${msg}`);
   const { spawnSync } = await import("node:child_process");
-  const { claudeBin } = await import("./paths.js");
-  const claude = spawnSync(claudeBin(), ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
-  note(claude ? `claude command found (${claudeBin()}): dashboard Draft and Ask use it` : "claude command not found: dashboard Draft is off; Ask can use ANTHROPIC_API_KEY or OPENAI_API_KEY instead (set OPENAPPLY_CLAUDE_BIN if it is installed elsewhere)");
+  const { agentBin, agentCli, agentModel } = await import("./paths.js");
+  const agent = agentCli();
+  const bin = agentBin();
+  const name = agent === "trae" ? "traecli" : "claude";
+  const found = spawnSync(bin, ["--version"], { timeout: 8000, stdio: "ignore" }).status === 0;
+  note(found
+    ? `${name} command found (${bin}): dashboard Draft and Ask use it with the ${agentModel()} model`
+    : `${name} command not found: dashboard Draft and Ask are off (install ${name}, or set ${agent === "trae" ? "OPENAPPLY_TRAE_BIN" : "OPENAPPLY_CLAUDE_BIN"}); Ask can still use ANTHROPIC_API_KEY or OPENAI_API_KEY`);
+  note(`agent CLI: OPENAPPLY_AGENT=${agent} (set it to ${agent === "trae" ? "claude" : "trae"} to switch)`);
   const { texEngine } = await import("./pdf.js");
   const tex = texEngine();
   note(tex ? `TeX engine ${tex}: LaTeX cover letters on` : "no TeX engine: cover letters render as HTML (install tectonic for LaTeX)");

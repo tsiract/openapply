@@ -1,6 +1,7 @@
 import { postingAge } from "./age.js";
 import { aboveTargetLevel, scoreJob } from "./match.js";
 import { loadProfile, loadResume } from "./profile.js";
+import { targetLocations } from "./regions.js";
 import type { Job, JobFilters, Profile } from "./types.js";
 
 /** Common US metros by the names people type; the label is what the location filter searches for. */
@@ -40,7 +41,7 @@ function placeOf(tail: string, targets: string[]): { location?: string; remote?:
 export function readPlace(f: JobFilters, profile: Profile | undefined = loadProfile()): { filters: JobFilters; interpreted?: PlaceRead } {
   if (!f.query?.trim() || f.location || f.remote !== undefined) return { filters: f };
   const raw = f.query.trim().split(/\s+/);
-  const targets = Array.isArray(profile?.targets?.locations) ? profile!.targets!.locations! : [];
+  const targets = targetLocations(profile);
   for (let n = Math.min(3, raw.length - 1); n >= 1; n--) {
     const place = placeOf(words(raw.slice(-n).join(" ")).join(" "), targets);
     if (!place) continue;

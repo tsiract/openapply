@@ -76,5 +76,39 @@ export function claudeBin(env: NodeJS.ProcessEnv = process.env): string {
   return existsSync(local) ? local : "claude";
 }
 
+/**
+ * The TraeCode CLI command: OPENAPPLY_TRAE_BIN, else the native installer's ~/.local/bin/traecli when it exists, else
+ * plain `traecli` from PATH.
+ */
+export function traeBin(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.OPENAPPLY_TRAE_BIN) return env.OPENAPPLY_TRAE_BIN;
+  const local = join(homedir(), ".local", "bin", process.platform === "win32" ? "traecli.exe" : "traecli");
+  return existsSync(local) ? local : "traecli";
+}
+
+/** Which local AI agent CLI drives OpenApply's model work: Claude Code's `claude` (default) or TraeCode CLI's `traecli`. */
+export type AgentCli = "claude" | "trae";
+
+/**
+ * The agent CLI chosen by OPENAPPLY_AGENT: "trae" (or "trae-cli"/"traecli") picks TraeCode CLI; anything else keeps
+ * Claude Code. This one switch moves the dashboard Draft/Ask work from one command to the other.
+ */
+export function agentCli(env: NodeJS.ProcessEnv = process.env): AgentCli {
+  const v = (env.OPENAPPLY_AGENT ?? "").trim().toLowerCase();
+  return v === "trae" || v === "trae-cli" || v === "traecli" ? "trae" : "claude";
+}
+
+/** The chosen agent CLI command. */
+export function agentBin(env: NodeJS.ProcessEnv = process.env): string {
+  return agentCli(env) === "trae" ? traeBin(env) : claudeBin(env);
+}
+
+/** The model the agent CLI runs: OPENAPPLY_AGENT_MODEL, else "auto" for TraeCode CLI, "sonnet" for Claude Code. */
+export function agentModel(env: NodeJS.ProcessEnv = process.env): string {
+  const m = env.OPENAPPLY_AGENT_MODEL?.trim();
+  if (m) return m;
+  return agentCli(env) === "trae" ? "auto" : "sonnet";
+}
+
 /** Package root (where data/ and ui/ live), resolved from src/ or dist/. */
 export const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");

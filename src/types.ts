@@ -61,6 +61,8 @@ export interface JobFilters {
   /** Instead of the substring: every name of the place `location` names (search.ts placeNames), each a whole word. */
   locationNames?: string[];
   remote?: boolean;
+  /** Only roles located in the EU/EEA (Switzerland, Norway and Iceland too). */
+  eu?: boolean;
   ats?: Ats;
   postedWithinDays?: number;
   minSalary?: number;
@@ -110,6 +112,8 @@ export interface Profile {
     titles?: string[];
     keywords?: string[];
     locations?: string[];
+    /** Region preset keys (see regions.ts) whose countries count as target locations, alongside `locations`. */
+    regions?: string[];
     remoteOk?: boolean;
     excludeCompanies?: string[];
     /** Companies whose other roles still show in matches after the user withdrew from one of their roles. */

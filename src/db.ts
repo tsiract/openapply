@@ -1,11 +1,19 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { ensureHome, paths } from "./paths.js";
+import { isEuLocation } from "./eu.js";
 import { boardCompany, companyFromBase, detectRemote, slugBase, truncateWords } from "./text.js";
 import type {
   Application, ApplicationEvent, ApplicationStatus, Board, Job, JobFilters, NormalizedJob,
 } from "./types.js";
 
 let db: DatabaseSync | null = null;
+
+/**
+ * node:sqlite is loaded on first use, never at import: the CLI and MCP server install their own warning listener
+ * (quiet.ts) as the very first import, and a static import would make Node print the "SQLite is an experimental
+ * feature" notice while the module graph is still linking, before that listener is in place.
+ */
+export const sqlite = (): typeof import("node:sqlite") => process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
 /** board_slug of the placeholder jobs that history import creates (ats "other"). */
 const HISTORY_BOARD = "history";
@@ -78,6 +86,16 @@ CREATE TABLE IF NOT EXISTS outreach (
   notes TEXT
 );
 CREATE INDEX IF NOT EXISTS outreach_company ON outreach(lower(company));
+CREATE TABLE IF NOT EXISTS captchas (
+  job_id TEXT PRIMARY KEY,
+  company TEXT, title TEXT, ats TEXT, url TEXT,
+  kind TEXT NOT NULL DEFAULT 'other',
+  kinds TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 1,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL
+);
 `;
 
 /* Kept apart from SCHEMA: the compaction migration runs between the tables and the triggers. */
@@ -103,7 +121,7 @@ END;
 export function getDb(): DatabaseSync {
   if (db) return db;
   ensureHome();
-  const d = new DatabaseSync(paths.db);
+  const d = new (sqlite().DatabaseSync)(paths.db);
   try {
     d.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
     d.exec(SCHEMA);
@@ -389,6 +407,10 @@ export function searchJobs(f: JobFilters = {}): { total: number; jobs: Job[] } {
     where.push("oa_place(jobs.location)");
   } else if (f.location) { where.push("lower(jobs.location) LIKE ?"); args.push(`%${f.location.toLowerCase()}%`); }
   if (f.remote !== undefined) { where.push("jobs.remote = ?"); args.push(f.remote ? 1 : 0); }
+  if (f.eu) {
+    d.function("oa_eu", loc => (isEuLocation(String(loc ?? "")) ? 1 : 0));
+    where.push("oa_eu(jobs.location)");
+  }
   if (f.ats) { where.push("jobs.ats = ?"); args.push(f.ats); }
   if (f.postedWithinDays != null && Number.isFinite(f.postedWithinDays)) {
     const days = Math.min(Math.max(f.postedWithinDays, 1), 3650);
@@ -504,6 +526,9 @@ export function kvGet(k: string): string | undefined {
 }
 export function kvSet(k: string, v: string): void {
   getDb().prepare("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(k, v);
+}
+export function kvDel(k: string): void {
+  getDb().prepare("DELETE FROM kv WHERE k = ?").run(k);
 }
 /** A JSON value from kv; undefined when missing or unreadable. */
 export function kvGetJson<T>(k: string): T | undefined {

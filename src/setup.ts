@@ -26,9 +26,20 @@ export function markAgentSeen(): void {
   if (!db.kvGet(AGENT_SEEN)) db.kvSet(AGENT_SEEN, new Date().toISOString());
 }
 
-/** Whether an agent has called OpenApply yet, and the command that adds it to Claude Code (as `openapply connect` prints). */
-export function agentSetup(): { connected: boolean; command: string } {
-  return { connected: !!db.kvGet(AGENT_SEEN), command: `claude mcp add -s user openapply -- node ${join(pkgRoot, "dist", "mcp.js")}` };
+/** How to add OpenApply to one agent: a shell command, or a JSON snippet for clients that take an mcpServers block. */
+export interface AgentConnect { name: string; command?: string; json?: string }
+
+/** Whether an agent has called OpenApply yet, and how to add it to the common MCP clients (as `openapply connect` prints). */
+export function agentSetup(): { connected: boolean; agents: AgentConnect[] } {
+  const mcp = join(pkgRoot, "dist", "mcp.js");
+  return {
+    connected: !!db.kvGet(AGENT_SEEN),
+    agents: [
+      { name: "Claude Code", command: `claude mcp add -s user openapply -- node ${mcp}` },
+      { name: "Codex", command: `codex mcp add openapply -- node ${mcp}` },
+      { name: "Cursor / VS Code / other MCP clients", json: `{ "openapply": { "command": "node", "args": ["${mcp}"] } }` },
+    ],
+  };
 }
 
 /** Why list_matches has nothing on a first run (no resume, no target roles, empty index), with the tool to call next; undefined when setup is done. */

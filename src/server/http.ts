@@ -19,12 +19,15 @@ import { recordVoice } from "../voice.js";
 import type { Outreach } from "../types.js";
 import { findEverywhere } from "../find.js";
 import { focusedSearch, type FocusSort } from "../focus.js";
+import { euTags } from "../eu.js";
 import { levelAbove, matchScores, placeNames, readPlace, relevanceWeight } from "../search.js";
 import { appliedRows, assertNotDuplicate, DuplicateApplicationError, priorFields } from "../prior.js";
 import { companyWebsite } from "../website.js";
 import { loadResume } from "../profile.js";
 import { loadStrategy } from "../strategy.js";
-import { ask, askOutreach, askStatus, panelDraft, askStrategy, validateMessages, type AskDeps, type AskMessage } from "../ask.js";
+import { listCaptchas, pendingCaptchas, setCaptchaStatus, type CaptchaStatus } from "../captchas.js";
+import { listSubscriptions, pushStatus, sendPush, setPushEnabled, subscribePush, unsubscribePush } from "../pwa.js";
+import { ask, askConfig, askConfigView, askOutreach, askStatus, applyMode, clearAskThread, compactMessages, loadAskThread, panelDraft, saveAskConfig, saveAskThread, saveFileConfig, askStrategy, validateMessages, validateThread, type AskDeps, type AskEvent, type AskMessage } from "../ask.js";
 import type { ApplicationStatus, Job, JobFilters } from "../types.js";
 
 export interface ServerOptions {
@@ -36,6 +39,12 @@ export interface ServerOptions {
   runDeps?: RunDeps;
   /** Provider stand-ins for the Ask panel (tests). */
   askDeps?: AskDeps;
+  /**
+   * Extra Host names the dashboard accepts, on top of 127.0.0.1 and localhost. A phone on the same Tailnet reaches
+   * the server by its tailnet name, which the DNS-rebinding guard would otherwise refuse. Give a bare host
+   * ("myhost.tailnet.ts.net") or host:port. OPENAPPLY_ALLOW_HOSTS (comma-separated) does the same.
+   */
+  allowHosts?: string[];
 }
 
 class HttpError extends Error {
@@ -47,6 +56,7 @@ const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".pdf": "application/pdf",
   ".json": "application/json; charset=utf-8", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 const PACK_FILES = new Set(["resume.pdf", "cover-letter.pdf", "pack.json"]);
 const MAX_BODY = 1_000_000;
@@ -156,7 +166,7 @@ function learnOutreach(before: Outreach | undefined, after: Outreach, patch: { m
     recordVoice({ kind: "outreach", ref: String(before.id), about, after: after.message, how: "sent" });
   }
 }
-async function streamAsk(res: ServerResponse, deps: AskDeps | undefined, run: (signal: AbortSignal) => AsyncIterable<string | object>): Promise<void> {
+async function streamAsk(res: ServerResponse, deps: AskDeps | undefined, run: (signal: AbortSignal, onEvent: (e: AskEvent) => void) => AsyncIterable<string | object>): Promise<void> {
   const status = askStatus(deps);
   if (!status.available) throw new HttpError(503, status.reason ?? "Ask is not set up");
   const abort = new AbortController();
@@ -164,8 +174,9 @@ async function streamAsk(res: ServerResponse, deps: AskDeps | undefined, run: (s
   res.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" });
   const line = (o: object) => { res.write(JSON.stringify(o) + "\n"); };
   try {
-    // a plain string is reply text; an object is an event of its own (the voice panel's progress and its final reply)
-    for await (const ev of run(abort.signal)) line(typeof ev === "string" ? { text: ev } : ev);
+    // a plain string is reply text; an object is an event of its own (a tool-call status, a token count, the voice
+    // panel's progress and its final reply). The provider raises them through onEvent, off the text stream.
+    for await (const ev of run(abort.signal, e => line(e))) line(typeof ev === "string" ? { text: ev } : ev);
     line({ done: true });
   } catch (e) {
     if (!abort.signal.aborted) line({ error: e instanceof Error ? e.message : String(e) });
@@ -189,6 +200,8 @@ export async function startServer(
   const BUILD = new Date().toISOString();
   const load = opts.importer ?? ((name: string) => import(name));
   let actualPort = port;
+  // Where the dashboard listens: loopback by default, else OPENAPPLY_BIND (e.g. 0.0.0.0 for the LAN).
+  const bind = (process.env.OPENAPPLY_BIND ?? "").trim() || "127.0.0.1";
 
   /** Dynamic import of a sibling module; any failure means "not ready". */
   async function mod(name: string): Promise<any> {
@@ -240,14 +253,33 @@ export async function startServer(
     return result;
   }
 
-  const allowedHosts = () => [`127.0.0.1:${actualPort}`, `localhost:${actualPort}`];
+  // The bind address (OPENAPPLY_BIND; loopback by default) and the extra hostnames the dashboard answers on.
+  // OPENAPPLY_ALLOWED_HOSTS (comma-separated; "*" accepts any) is the env form; --allow-host / OPENAPPLY_ALLOW_HOSTS
+  // adds a phone's tailnet name the same way, so it reaches the dashboard over the Tailnet. A preview/LAN/proxy URL
+  // sends its own Host header, which the loopback default would reject: list it here (or bind off loopback) to let it
+  // through. Every other Host is refused, which keeps the DNS-rebinding guard intact (evil.example stays 403).
+  const loopbackBind = bind === "127.0.0.1" || bind === "localhost" || bind === "::1";
+  const extraHosts = [
+    ...(process.env.OPENAPPLY_ALLOWED_HOSTS ?? "").split(","),
+    ...(opts.allowHosts ?? (process.env.OPENAPPLY_ALLOW_HOSTS ?? "").split(",")),
+  ].map(s => s.trim().toLowerCase()).filter(Boolean);
+  const anyHost = extraHosts.includes("*") || !loopbackBind; // a non-loopback bind is itself an opt-in to outside hosts
+  const hostOk = (host?: string): boolean => {
+    if (!host) return true; // an HTTP/1.0 client with no Host header: nothing to rebind against
+    if (anyHost) return true;
+    const h = host.toLowerCase();
+    if (h === `127.0.0.1:${actualPort}` || h === `localhost:${actualPort}` || h === `[::1]:${actualPort}`) return true;
+    return extraHosts.some(e => e === h || e === h.split(":")[0]);
+  };
+  const originOk = (origin: string): boolean => {
+    try { const u = new URL(origin); return /^https?:$/.test(u.protocol) && hostOk(u.host); } catch { return false; }
+  };
 
   function guard(req: IncomingMessage, mutating: boolean): void {
-    const host = req.headers.host;
-    if (host && !allowedHosts().includes(host)) throw new HttpError(403, "Bad Host header");
+    if (!hostOk(req.headers.host)) throw new HttpError(403, "Bad Host header");
     if (!mutating) return;
     const origin = req.headers.origin;
-    if (origin && !allowedHosts().some(h => origin === `http://${h}`)) throw new HttpError(403, "Cross-origin request blocked");
+    if (origin && !originOk(origin)) throw new HttpError(403, "Cross-origin request blocked");
     if (req.headers["x-openapply"] !== "1") throw new HttpError(403, "Missing X-OpenApply header");
   }
 
@@ -291,6 +323,121 @@ export async function startServer(
       if (method === "GET" && b === "browser" && !c) return send(res, 200, await fillBrowser());
       // Whether the Ask panel has a model to talk to, and where a question would be sent. Never the key.
       if (method === "GET" && b === "ask" && !c) return send(res, 200, askStatus(opts.askDeps));
+      // The dashboard's AI settings: which provider answers and what is installed (GET), and setting them from the UI
+      // (PUT) by writing ~/.openapply/ask.json. The saved API key is never sent back, only whether one is on file.
+      if (b === "ask" && c === "config") {
+        if (method === "GET") return send(res, 200, askConfigView(opts.askDeps));
+        if (method === "PUT") {
+          const body = await readBody(req);
+          try { return send(res, 200, saveAskConfig(body, opts.askDeps)); }
+          catch (e) { throw new HttpError(400, (e as Error).message); }
+        }
+        throw new HttpError(405, "Use GET or PUT on /api/ask/config");
+      }
+      // A saved Ask thread: the turns the panel keeps between visits, keyed by the client ("job:<id>", "strategy:<co>",
+      // "outreach:<id>", "nudge:<id>"). Local only. GET reads it, PUT writes it, DELETE forgets it.
+      if (b === "ask" && c === "thread") {
+        const key = q.get("key") ?? "";
+        if (method === "GET") {
+          if (!key) throw new HttpError(400, "key is required");
+          return send(res, 200, { session: loadAskThread(key) ?? null });
+        }
+        if (method === "PUT") {
+          const body = await readBody(req);
+          const k = typeof body.key === "string" ? body.key.trim() : "";
+          if (!k) throw new HttpError(400, "key is required");
+          let messages: AskMessage[];
+          try { messages = validateThread(body.messages); } catch (e) { throw new HttpError(400, (e as Error).message); }
+          return send(res, 200, { session: saveAskThread(k, messages) });
+        }
+        if (method === "DELETE") {
+          if (!key) throw new HttpError(400, "key is required");
+          clearAskThread(key);
+          return send(res, 200, { ok: true });
+        }
+        throw new HttpError(405, "Use GET, PUT or DELETE on /api/ask/thread");
+      }
+      // Fold a long thread's older turns into a summary, keeping the recent turns as written — the standard /compact.
+      // Read-only: it answers with the compacted messages, and the client stores them in the thread's place.
+      if (method === "POST" && b === "ask" && c === "compact") {
+        const body = await readBody(req);
+        let messages: AskMessage[];
+        try { messages = validateThread(body.messages); } catch (e) { throw new HttpError(400, (e as Error).message); }
+        const { config, reason } = askConfig(opts.askDeps);
+        if (!config) throw new HttpError(503, reason ?? "Ask is not set up");
+        return send(res, 200, { messages: await compactMessages(messages, config, opts.askDeps) });
+      }
+      // How OpenApply applies (ask.json applyMode), edited by the Settings page. GET reads, PUT writes that one key.
+      if (method === "GET" && b === "settings" && !c) return send(res, 200, { applyMode: applyMode() });
+      if (method === "PUT" && b === "settings" && !c) {
+        const body = await readBody(req);
+        if (body.applyMode !== "direct" && body.applyMode !== "all") throw new HttpError(400, 'applyMode must be "direct" or "all"');
+        saveFileConfig({ applyMode: body.applyMode });
+        return send(res, 200, { applyMode: applyMode() });
+      }
+      // Phone push (src/pwa.ts): the Settings card's state, and the phone's own subscribe/unsubscribe. Off until the
+      // user turns it on; a `true` here never sends on its own — only a run that needs the user pushes.
+      if (method === "GET" && b === "push" && !c) return send(res, 200, pushStatus());
+      if (method === "PUT" && b === "push" && !c) {
+        const body = await readBody(req);
+        if (typeof body.enabled !== "boolean") throw new HttpError(400, "enabled must be true or false");
+        return send(res, 200, { ...pushStatus(), enabled: setPushEnabled(body.enabled) });
+      }
+      if (method === "POST" && b === "push" && c === "subscribe" && !d) {
+        const body = await readBody(req);
+        const sub = body?.subscription ?? body;
+        const keys = sub?.keys;
+        if (typeof sub?.endpoint !== "string" || typeof keys?.p256dh !== "string" || typeof keys?.auth !== "string") {
+          throw new HttpError(400, "a subscription with an endpoint, p256dh and auth is required");
+        }
+        subscribePush({ endpoint: sub.endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth }, createdAt: new Date().toISOString(), ...(typeof body.label === "string" ? { label: body.label } : {}) });
+        return send(res, 200, { subscribed: true, subscriptions: listSubscriptions().length });
+      }
+      if (method === "POST" && b === "push" && c === "unsubscribe" && !d) {
+        const body = await readBody(req);
+        if (typeof body?.endpoint !== "string") throw new HttpError(400, "endpoint is required");
+        return send(res, 200, { unsubscribed: true, subscriptions: unsubscribePush(body.endpoint) });
+      }
+      // Send one now, so the Settings page can prove the phone is set up.
+      if (method === "POST" && b === "push" && c === "test" && !d) {
+        return send(res, 200, await sendPush({ title: "OpenApply", body: "Test notification — your phone is set up.", url: "/#/settings", tag: "test" }));
+      }
+      // CAPTCHAs met while applying: the revisit list. OpenApply never solves one; the user clears it (visible browser
+      // or the phone PWA). GET reads, POST :jobId sets the status, POST :jobId/reopen brings the form back up.
+      if (method === "GET" && b === "captchas" && !c) {
+        const status = q.get("status");
+        if (status && !["pending", "solving", "solved", "skipped"].includes(status)) throw new HttpError(400, "status must be pending, solving, solved or skipped");
+        return send(res, 200, { pending: pendingCaptchas(), captchas: listCaptchas((status as CaptchaStatus) || undefined) });
+      }
+      if (method === "POST" && b === "captchas" && c && d === "reopen") {
+        const inspectForm = await fn<(id: string) => Promise<unknown>>("apply/engine", "inspectForm");
+        try { setCaptchaStatus(c, "solving"); } catch { throw new HttpError(404, `No captcha recorded for ${c}.`); }
+        try { return send(res, 200, { reopened: true, inspection: await inspectForm(c) }); }
+        catch (e) { throw new HttpError(409, e instanceof Error ? e.message : String(e)); }
+      }
+      // Solve the challenge from the phone PWA (src/apply/remote-solve.ts): GET a screenshot of the Mac's browser to
+      // tap on, POST the taps back. Every click replayed in the Mac's browser is one the user made on the phone;
+      // OpenApply never reads the challenge or answers it. A 409 carries the plain reason (no page open, nothing up).
+      if (method === "GET" && b === "captchas" && c && d === "challenge") {
+        const capture = await fn<(id: string) => Promise<unknown>>("apply/remote-solve", "captureChallenge");
+        try { return send(res, 200, { challenge: await capture(c) }); }
+        catch (e) { throw new HttpError(409, e instanceof Error ? e.message : String(e)); }
+      }
+      if (method === "POST" && b === "captchas" && c && d === "solve") {
+        const body = await readBody(req);
+        const validate = await fn<(a: unknown) => unknown>("apply/remote-solve", "validateActions");
+        let actions: unknown;
+        try { actions = validate(body?.actions); } catch (e) { throw new HttpError(400, e instanceof Error ? e.message : String(e)); }
+        const apply = await fn<(id: string, a: unknown) => Promise<unknown>>("apply/remote-solve", "applySolveActions");
+        try { return send(res, 200, await apply(c, actions)); }
+        catch (e) { throw new HttpError(409, e instanceof Error ? e.message : String(e)); }
+      }
+      if (method === "POST" && b === "captchas" && c && !d) {
+        const body = await readBody(req);
+        if (!["pending", "solving", "solved", "skipped"].includes(body.status)) throw new HttpError(400, "status must be pending, solving, solved or skipped");
+        try { return send(res, 200, setCaptchaStatus(c, body.status as CaptchaStatus)); }
+        catch (e) { throw new HttpError(404, e instanceof Error ? e.message : String(e)); }
+      }
       // A question about one strategy card (a lead company in strategy.json), streamed like a job's. Read-only.
       if (method === "POST" && b === "strategy" && c === "ask" && !d) {
         const body = await readBody(req);
@@ -298,7 +445,7 @@ export async function startServer(
         const messages = askMessages(body);
         const { config } = loadStrategy();
         if (!config.companies.some(x => x.company.trim().toLowerCase() === body.company.trim().toLowerCase())) throw new HttpError(404, `${body.company} is not a company in strategy.json`);
-        return streamAsk(res, opts.askDeps, signal => askStrategy(body.company, messages, { signal }, opts.askDeps));
+        return streamAsk(res, opts.askDeps, (signal, onEvent) => askStrategy(body.company, messages, { signal, onEvent }, opts.askDeps));
       }
       // Every question the user still has to answer before a saved or drafted pack can be filled, one entry per
       // question text across packs. Answers are saved through PUT /api/jobs/:id/pack, so the checks run again.
@@ -369,6 +516,7 @@ export async function startServer(
         const f: JobFilters = {
           query: q.get("q") || undefined, location: q.get("location") || undefined,
           company: q.get("company") || undefined, remote: q.get("remote") === "1" ? true : undefined,
+          eu: q.get("eu") === "1" ? true : undefined,
           postedWithinDays: num(q, "days"), limit: num(q, "limit"), offset: num(q, "offset"),
         };
         // Trailing place words ("... new york") become the location filter; the reply says what was searched.
@@ -379,12 +527,12 @@ export async function startServer(
           const sort = q.get("sort");
           if (sort && !["best", "score", "recent"].includes(sort)) throw new HttpError(400, "sort must be best, score or recent");
           const r = focusedSearch({ ...filters, locationNames: placeNames(filters.location), anywhere: q.get("anywhere") === "1",
-            includeInterns: q.get("interns") === "1", minScore: num(q, "min_score"), sort: (sort || undefined) as FocusSort | undefined });
+            eu: q.get("eu") === "1", includeInterns: q.get("interns") === "1", minScore: num(q, "min_score"), sort: (sort || undefined) as FocusSort | undefined });
           const rows = appliedRows();
           const own = new Map(listApplications().map(a => [a.jobId, a]));
           return send(res, 200, { total: r.total, hidden: r.hidden, places: r.places, capped: r.capped, ...(interpreted ? { interpreted } : {}), jobs: r.jobs.map(j => {
             const a = own.get(j.id);
-            return { ...trunc(j), score: j.score, ...(j.aboveLevel ? { aboveLevel: true } : {}), ...(j.titleMatch ? { titleMatch: j.titleMatch } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
+            return { ...trunc(j), score: j.score, tags: euTags(j), ...(j.aboveLevel ? { aboveLevel: true } : {}), ...(j.titleMatch ? { titleMatch: j.titleMatch } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
           }) });
         }
         const above = levelAbove();
@@ -395,7 +543,7 @@ export async function startServer(
         const scores = matchScores(r.jobs);
         return send(res, 200, { total: r.total, ...(interpreted ? { interpreted } : {}), jobs: r.jobs.map(j => {
           const a = own.get(j.id);
-          return { ...trunc(j), score: scores.get(j.id), ...(above(j.title) ? { aboveLevel: true } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
+          return { ...trunc(j), score: scores.get(j.id), tags: euTags(j), ...(above(j.title) ? { aboveLevel: true } : {}), ...priorFields(j, rows), ...(a ? { application: { status: a.status, submittedAt: a.submittedAt } } : {}) };
         }) });
       }
       if (b === "jobs" && c) {
@@ -483,7 +631,7 @@ export async function startServer(
           const body = await readBody(req);
           const messages = askMessages(body);
           if (body.question !== undefined && (typeof body.question !== "string" || body.question.length > 2000)) throw new HttpError(400, "question must be a string");
-          return streamAsk(res, opts.askDeps, signal => ask(c, messages, { focusQuestion: body.question, signal }, opts.askDeps));
+          return streamAsk(res, opts.askDeps, (signal, onEvent) => ask(c, messages, { focusQuestion: body.question, signal, onEvent }, opts.askDeps));
         }
         if (method === "GET" && d === "run") return send(res, 200, { run: getRun(c) ?? null, status: getApplication(c)?.status ?? null });
         // Draft runs a background `claude -p`; fill runs the form filler in-process. Neither submits: approve does.
@@ -721,8 +869,8 @@ export async function startServer(
         if (nudge && o.status !== "sent" && o.status !== "accepted") throw new HttpError(409, `That message is ${o.status}; a nudge follows a sent message with no reply yet.`);
         if (!nudge && o.status !== "draft") throw new HttpError(409, `That message was already ${o.status}; only an unsent draft can be redrafted.`);
         // every version Ask writes goes through the voice panel (graded, rewritten toward the target) before it is final
-        const panelAsk = (await fn("voice-panel", "askOutreachPanel")) as (id: number, m: AskMessage[], o: { signal?: AbortSignal; nudge?: boolean }, d?: AskDeps) => AsyncIterable<object>;
-        return streamAsk(res, opts.askDeps, signal => panelAsk(Number(c), messages, { signal, nudge }, opts.askDeps));
+        const panelAsk = (await fn("voice-panel", "askOutreachPanel")) as (id: number, m: AskMessage[], o: { signal?: AbortSignal; nudge?: boolean; onEvent?: (e: AskEvent) => void }, d?: AskDeps) => AsyncIterable<object>;
+        return streamAsk(res, opts.askDeps, (signal, onEvent) => panelAsk(Number(c), messages, { signal, nudge, onEvent }, opts.askDeps));
       }
       // The user's verdict on a message: good, not quite (with an optional reason), or null to take it back. text: an Ask AI version
       // that is not the saved message.
@@ -808,11 +956,13 @@ export async function startServer(
 
   await new Promise<void>((ok, fail) => {
     server.once("error", fail);
-    server.listen(port, "127.0.0.1", () => ok());
+    server.listen(port, bind, () => ok());
   });
   actualPort = (server.address() as AddressInfo).port;
+  // "any" binds (0.0.0.0 / ::) have no one address to print, so the URL still names loopback.
+  const shownHost = bind === "0.0.0.0" || bind === "::" || bind === "" ? "127.0.0.1" : bind;
   return {
-    url: `http://127.0.0.1:${actualPort}`,
+    url: `http://${shownHost.includes(":") ? `[${shownHost}]` : shownHost}:${actualPort}`,
     port: actualPort,
     close: () => new Promise<void>(ok => { server.close(() => ok()); server.closeAllConnections(); }),
   };

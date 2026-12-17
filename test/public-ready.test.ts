@@ -38,6 +38,20 @@ test("the claude command: the env override wins, else plain claude or the native
   assert.ok(bin === "claude" || /[\\/]\.local[\\/]bin[\\/]claude(\.exe)?$/.test(bin), bin);
 });
 
+test("the traecli command and the OPENAPPLY_AGENT switch: trae picks traecli and the auto model, else claude and sonnet", () => {
+  assert.equal(paths.traeBin({ OPENAPPLY_TRAE_BIN: "/opt/traecli" }), "/opt/traecli");
+  const bin = paths.traeBin({});
+  assert.ok(bin === "traecli" || /[\\/]\.local[\\/]bin[\\/]traecli(\.exe)?$/.test(bin), bin);
+  assert.equal(paths.agentCli({}), "claude");
+  assert.equal(paths.agentCli({ OPENAPPLY_AGENT: "trae" }), "trae");
+  assert.equal(paths.agentCli({ OPENAPPLY_AGENT: "traecli" }), "trae");
+  assert.equal(paths.agentBin({ OPENAPPLY_AGENT: "trae", OPENAPPLY_TRAE_BIN: "/opt/traecli" }), "/opt/traecli");
+  assert.equal(paths.agentBin({ OPENAPPLY_CLAUDE_BIN: "/opt/claude" }), "/opt/claude");
+  assert.equal(paths.agentModel({ OPENAPPLY_AGENT: "trae" }), "auto");
+  assert.equal(paths.agentModel({}), "sonnet");
+  assert.equal(paths.agentModel({ OPENAPPLY_AGENT: "trae", OPENAPPLY_AGENT_MODEL: "gpt-5" }), "gpt-5");
+});
+
 test("the data folder is owner-only and JSON files are written whole", { skip: !posix }, () => {
   paths.ensureHome();
   assert.equal(statSync(paths.home()).mode & 0o777, 0o700);

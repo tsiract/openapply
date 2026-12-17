@@ -80,9 +80,20 @@ async function openAndAttach(): Promise<BrowserContext> {
   return b.contexts()[0];
 }
 
+/**
+ * Whether a window can actually be shown. macOS and Windows always can; on Linux it needs a display (X11/Wayland).
+ * Over a remote shell or a headless server there is none, and a headed launch fails outright, so headless is used.
+ */
+function hasDisplay(): boolean {
+  if (process.platform !== "linux") return true;
+  return !!process.env.DISPLAY || !!process.env.WAYLAND_DISPLAY;
+}
+/** Headed so the user can watch and take over; OPENAPPLY_HEADLESS=1 forces headless, =0 forces a window, and with no display it is headless anyway. */
+const headless = () => process.env.OPENAPPLY_HEADLESS === "1" || (process.env.OPENAPPLY_HEADLESS !== "0" && !hasDisplay());
+
 function launchHere(): Promise<BrowserContext> {
   return freeProfile().then(() => chromium.launchPersistentContext(paths.browserProfile, {
-    headless: process.env.OPENAPPLY_HEADLESS === "1",
+    headless: headless(),
     // Any Chromium-based browser (e.g. /Applications/Dia.app/Contents/MacOS/Dia); default is Playwright's Chromium.
     executablePath: process.env.OPENAPPLY_BROWSER_PATH || undefined,
     viewport: { width: 1280, height: 900 },
@@ -90,7 +101,7 @@ function launchHere(): Promise<BrowserContext> {
   })).then(c => { c.on("close", () => { ctx = null; pages.clear(); }); return c; });
 }
 
-/** Lazy singleton browser context. Headed unless OPENAPPLY_HEADLESS=1, so the user can watch and take over. */
+/** Lazy singleton browser context. Headed so the user can watch and take over, headless only when asked or there is no display. */
 export function browserContext(): Promise<BrowserContext> {
   if (!ctx) {
     ensureHome();
