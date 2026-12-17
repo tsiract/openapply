@@ -938,7 +938,15 @@ export async function startServer(
     }
     let file = resolve(uiDir, ...segs);
     if (file !== uiDir && !file.startsWith(uiDir + sep)) throw new HttpError(404, "Not found");
-    if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
+    if (existsSync(file) && statSync(file).isDirectory()) {
+      // A directory must be reached with its trailing slash, or the page's relative asset URLs (./solver.js,
+      // ./sw.js …) would resolve a level too high. This matters for the standalone solver app at /solve/.
+      if (!url.pathname.endsWith("/")) {
+        res.writeHead(308, { location: url.pathname + "/" + url.search });
+        return void res.end();
+      }
+      file = join(file, "index.html");
+    }
     return sendFile(res, file);
   }
 

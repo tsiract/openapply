@@ -73,11 +73,12 @@ export function recordCaptcha(
       last_seen = excluded.last_seen`)
     .run(job.id, job.company ?? null, job.title ?? null, job.ats ?? null, job.url ?? null, kind, joined, now, now);
   const rec = getCaptcha(job.id)!;
-  // Tell the phone, if the user turned push on: a challenge is waiting for them to clear it themselves.
+  // Tell the phone, if the user turned push on: a challenge is waiting. The tap opens the standalone solver
+  // app (ui/solve/), not the dashboard — that app exists only to clear challenges.
   notifyUser({
     title: "A challenge needs you",
     body: `${rec.company ?? "An employer"}${rec.title ? ` — ${rec.title}` : ""} is waiting for you to clear a ${rec.kind} check.`,
-    url: "/#/captchas", tag: `captcha:${rec.jobId}`,
+    url: "/solve/", tag: `captcha:${rec.jobId}`,
   });
   return rec;
 }
