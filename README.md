@@ -115,7 +115,7 @@ Both formats export only dated, recorded submissions and their later outcomes, i
 - **Your voice** (optional): `~/.openapply/voice.md` is a plain Markdown guide to how you write. Every drafter gets it whole: the Ask panel, and the outreach, tailoring and why-us briefs your agent reads (`voiceGuide`). Under a heading that starts with "Never", each phrase in double quotes is one you never write; a bullet that opens `Outreach:`, `Answers:` or `Letters:` applies only there. The voice guard flags those in every saved draft, next to a built-in list of things a model writes and a person does not (em dashes in a message, "honestly", "I hope this finds you well", "drive impact", a leftover `[placeholder]`). A drafted form answer is fixed or sent back for one rewrite before you see it. `scripts/voice-eval.ts` scores drafts against messages you really wrote, so a change to the guide can be measured.
 - **Applying**: `src/apply/*` drives a persistent, visible Chromium profile with adapters for Greenhouse, Lever and Ashby plus a generic form filler. Profile basics, files, work authorization, EEO (declined by default) and saved answers are mapped automatically; anything required and unknown comes back as `missing` for your agent to ask you.
 - **Dashboard**: `openapply ui` serves `ui/` and a local JSON API bound to 127.0.0.1 with Host, Origin and header checks.
-- **Phone (PWA)**: the dashboard installs to a phone's home screen. Reach it over your own Tailnet — run `openapply ui --allow-host <your-tailnet-name>` and serve it with `tailscale serve` for https — then turn on **Phone notifications** in Settings. When a run stops and needs you (a challenge to clear, a form to review) OpenApply sends a Web Push to your phone, so you can act without sitting at the machine. Push is VAPID-identified and RFC 8291-encrypted to your subscription; it is off until you enable it.
+- **Phone (PWA)**: the dashboard installs to a phone's home screen. A phone needs a secure context, so reach it over your own Tailnet with a Tailscale https certificate — either serve it from the dashboard itself (`make cert TS_NAME=<machine>.tailnet.ts.net` once, then `make dev TS_NAME=<machine>.tailnet.ts.net`), or let Tailscale terminate TLS (`tailscale serve --bg 4646`, with the dashboard run as `openapply ui --allow-host <machine>.tailnet.ts.net`). Then turn on **Phone notifications** in Settings. When a run stops and needs you (a challenge to clear, a form to review) OpenApply sends a Web Push to your phone, so you can act without sitting at the machine. Push is VAPID-identified and RFC 8291-encrypted to your subscription; it is off until you enable it.
 - **Scoreboard**: `src/scoreboard.ts` counts only what went out and who answered: warm asks (introductions, referrals and people met in person, each person once; cold notes are counted apart), submitted applications, first conversations, and rounds passed. Rounds come only from logged markers (`log_event` with JSON `round: 2`), never guessed from dates. Targets, lead companies, milestones and the decision gate live in `strategy.json` in the data folder; reads never write it.
 
 State: `~/.openapply/` holds `openapply.db`, `profile.json`, `resume.json`, `packs/<job>/`, `screenshots/`, `browser-profile/`, and `boards.json` for boards you add. Override with `OPENAPPLY_HOME`. Set `OPENAPPLY_HEADLESS=1` to hide the browser (not recommended when applying).
@@ -154,9 +154,33 @@ Environment variables (each overrides the same-named choice):
 | `OPENAPPLY_BROWSER_LAUNCH` | `open` (macOS only): start that browser through LaunchServices, for a dashboard run as a LaunchAgent |
 | `OPENAPPLY_HEADLESS` | `1` hides the browser (not recommended when applying) |
 | `OPENAPPLY_PORT` | Dashboard port (default 4646) |
+| `OPENAPPLY_BIND` | Address the dashboard binds (default `127.0.0.1`; `0.0.0.0` to reach it from the LAN or Tailnet) |
+| `OPENAPPLY_TLS_CERT`, `OPENAPPLY_TLS_KEY` | PEM cert and key; with both set the dashboard serves https itself (see Tailscale TLS) |
 | `OPENAPPLY_ALLOW_HOSTS` | Comma-separated Host names the dashboard also accepts (a phone's tailnet name), besides 127.0.0.1 and localhost |
 | `OPENAPPLY_TEX` | A TeX engine path for LaTeX cover letters, or `off` |
 | `OPENAPPLY_INDEX_URL` | An https URL (or file) of a shared index: `sync`, `sync_jobs` and the daily auto-sync load it instead of crawling every board. `sync --live` crawls anyway |
+
+## Tailscale TLS
+
+A phone's service worker and Web Push need a secure context (https). Over your own Tailnet, Tailscale provides a certificate for your machine's `.ts.net` name; `tailscale status` shows that name. Both ways run on the machine that runs OpenApply.
+
+**The dashboard serves https** (the usual path; what `make dev` does). Fetch a cert once, then start dev with it:
+
+```bash
+make cert TS_NAME=<machine>.tailnet.ts.net
+make dev TS_NAME=<machine>.tailnet.ts.net
+```
+
+`make dev` hands `OPENAPPLY_TLS_CERT`/`OPENAPPLY_TLS_KEY` to the dashboard and binds every interface, so the phone opens `https://<machine>.tailnet.ts.net:4646` (the CLI prints it). Set those two variables yourself instead of `TS_NAME` if you keep the cert elsewhere. The cert and key land in `.certs/`, which is git-ignored.
+
+**Tailscale terminates https.** Keep the dashboard on loopback and let Tailscale's proxy hold the cert:
+
+```bash
+openapply ui --allow-host <machine>.tailnet.ts.net   # or `make dev`
+make serve                                            # tailscale serve --bg 4646
+```
+
+The phone opens `https://<machine>.tailnet.ts.net/`. Tailscale renews the cert, the dashboard stays on loopback, and only the tailnet can reach the proxy. The `--allow-host` is needed because the proxy forwards the tailnet name as the `Host` header, which the loopback default would otherwise refuse.
 
 ## Responsible use
 

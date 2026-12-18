@@ -1,6 +1,7 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { readFile } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
@@ -202,6 +203,11 @@ export async function startServer(
   let actualPort = port;
   // Where the dashboard listens: loopback by default, else OPENAPPLY_BIND (e.g. 0.0.0.0 for the LAN).
   const bind = (process.env.OPENAPPLY_BIND ?? "").trim() || "127.0.0.1";
+  // TLS is opt-in: give both a PEM cert and its key and the dashboard serves https itself (the README's Tailscale
+  // section shows `tailscale cert`, whose output files are exactly these). Empty means plain http.
+  const tlsCert = (process.env.OPENAPPLY_TLS_CERT ?? "").trim();
+  const tlsKey = (process.env.OPENAPPLY_TLS_KEY ?? "").trim();
+  const tls = tlsCert !== "" && tlsKey !== "";
 
   /** Dynamic import of a sibling module; any failure means "not ready". */
   async function mod(name: string): Promise<any> {
@@ -942,7 +948,7 @@ export async function startServer(
     return sendFile(res, file);
   }
 
-  const server = createServer((req, res) => {
+  const listener = (req: IncomingMessage, res: ServerResponse) => {
     handle(req, res).catch(e => {
       if (res.headersSent) { res.end(); return; }
       if (e instanceof HttpError) return send(res, e.status, { error: e.message });
@@ -952,7 +958,11 @@ export async function startServer(
       const status = /^(Unknown (job|status)|Cannot (approve|fill|edit|keep|draft|follow up)|No pack for|Busy:|A (draft needs|LinkedIn draft))/.test(msg) ? 400 : 500;
       send(res, status, { error: msg });
     });
-  });
+  };
+  // https and http servers answer the same listener; a TLS server is an http one for every call made below.
+  const server: HttpServer = tls
+    ? createHttpsServer({ cert: readFileSync(tlsCert), key: readFileSync(tlsKey) }, listener) as unknown as HttpServer
+    : createHttpServer(listener);
 
   await new Promise<void>((ok, fail) => {
     server.once("error", fail);
@@ -961,15 +971,16 @@ export async function startServer(
   actualPort = (server.address() as AddressInfo).port;
   // "any" binds (0.0.0.0 / ::) have no one address to print, so the URL names loopback; the machine's own LAN
   // addresses are listed too, so a phone on the same Wi-Fi or Tailnet knows what to open.
+  const scheme = tls ? "https" : "http";
   const anyBind = bind === "0.0.0.0" || bind === "::" || bind === "";
   const shownHost = anyBind ? "127.0.0.1" : bind;
   const lan = anyBind
     ? [...new Set(Object.values(networkInterfaces()).flat()
         .filter(i => i && i.family === "IPv4" && !i.internal)
-        .map(i => `http://${i!.address}:${actualPort}`))]
+        .map(i => `${scheme}://${i!.address}:${actualPort}`))]
     : [];
   return {
-    url: `http://${shownHost.includes(":") ? `[${shownHost}]` : shownHost}:${actualPort}`,
+    url: `${scheme}://${shownHost.includes(":") ? `[${shownHost}]` : shownHost}:${actualPort}`,
     lan,
     port: actualPort,
     close: () => new Promise<void>(ok => { server.close(() => ok()); server.closeAllConnections(); }),

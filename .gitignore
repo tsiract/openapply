@@ -4,3 +4,4 @@ dist
 *.log
 test/.tmp
 scripts/seed-candidates/local-slugs.json
+.certs
