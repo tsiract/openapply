@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { readFile } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { getJobFull } from "../details.js";
@@ -195,7 +195,7 @@ const STOP_REASONS: [RegExp, string][] = [
 
 export async function startServer(
   port = 4646, opts: ServerOptions = {},
-): Promise<{ url: string; port: number; close(): Promise<void> }> {
+): Promise<{ url: string; lan: string[]; port: number; close(): Promise<void> }> {
   const uiDir = resolve(opts.uiDir ?? join(pkgRoot, "ui"));
   const BUILD = new Date().toISOString();
   const load = opts.importer ?? ((name: string) => import(name));
@@ -938,15 +938,7 @@ export async function startServer(
     }
     let file = resolve(uiDir, ...segs);
     if (file !== uiDir && !file.startsWith(uiDir + sep)) throw new HttpError(404, "Not found");
-    if (existsSync(file) && statSync(file).isDirectory()) {
-      // A directory must be reached with its trailing slash, or the page's relative asset URLs (./solver.js,
-      // ./sw.js …) would resolve a level too high. This matters for the standalone solver app at /solve/.
-      if (!url.pathname.endsWith("/")) {
-        res.writeHead(308, { location: url.pathname + "/" + url.search });
-        return void res.end();
-      }
-      file = join(file, "index.html");
-    }
+    if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
     return sendFile(res, file);
   }
 
@@ -967,10 +959,18 @@ export async function startServer(
     server.listen(port, bind, () => ok());
   });
   actualPort = (server.address() as AddressInfo).port;
-  // "any" binds (0.0.0.0 / ::) have no one address to print, so the URL still names loopback.
-  const shownHost = bind === "0.0.0.0" || bind === "::" || bind === "" ? "127.0.0.1" : bind;
+  // "any" binds (0.0.0.0 / ::) have no one address to print, so the URL names loopback; the machine's own LAN
+  // addresses are listed too, so a phone on the same Wi-Fi or Tailnet knows what to open.
+  const anyBind = bind === "0.0.0.0" || bind === "::" || bind === "";
+  const shownHost = anyBind ? "127.0.0.1" : bind;
+  const lan = anyBind
+    ? [...new Set(Object.values(networkInterfaces()).flat()
+        .filter(i => i && i.family === "IPv4" && !i.internal)
+        .map(i => `http://${i!.address}:${actualPort}`))]
+    : [];
   return {
     url: `http://${shownHost.includes(":") ? `[${shownHost}]` : shownHost}:${actualPort}`,
+    lan,
     port: actualPort,
     close: () => new Promise<void>(ok => { server.close(() => ok()); server.closeAllConnections(); }),
   };

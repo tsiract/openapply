@@ -1,6 +1,6 @@
-// OpenApply dashboard service worker. Caches the app shell so the dashboard installs to the home screen and
-// opens offline. Live data (/api/*, /files/*) is never cached: the phone must always see the server's own
-// answer. Push notifications are not handled here — the standalone solver app (ui/solve/) owns them.
+// OpenApply PWA service worker. Caches the app shell so the dashboard installs to the home screen and opens
+// offline, and shows the push notifications the local server sends when a run needs the user. Live data
+// (/api/*, /files/*) is never cached: the phone must always see the server's own answer.
 
 const CACHE = "openapply-v1";
 const SHELL = ["/", "/index.html", "/app.js", "/app.css", "/demo-data.js", "/favicon.svg", "/manifest.webmanifest"];
@@ -31,4 +31,21 @@ self.addEventListener("fetch", (e) => {
       return res;
     }).catch(() => caches.match(req).then((r) => r || caches.match("/")).then((r) => r || Response.error())),
   );
+});
+
+self.addEventListener("push", (e) => {
+  let note = { title: "OpenApply", body: "A run needs you.", data: {} };
+  try { if (e.data) note = { ...note, ...e.data.json() }; } catch { /* a plain-text payload: keep the defaults */ }
+  e.waitUntil(self.registration.showNotification(note.title, {
+    body: note.body, icon: "/favicon.svg", badge: "/favicon.svg", data: note.data, tag: note.tag,
+  }));
+});
+
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  const target = e.notification.data?.url || "/";
+  e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((cs) => {
+    for (const c of cs) { if ("focus" in c) { c.navigate(target).catch(() => {}); return c.focus(); } }
+    return self.clients.openWindow(target);
+  }));
 });

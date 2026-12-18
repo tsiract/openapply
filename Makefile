@@ -1,7 +1,7 @@
 # OpenApply — developer helpers.
 #
 #   make            install dependencies (the default goal; same as `make install`)
-#   make dev        free this project's own ports, then run the dashboard in dev
+#   make dev        free this project's own ports, then run the dashboard on the network (0.0.0.0)
 #   make kill       stop whatever this project left listening on its own ports
 #
 # "Our own" ports are the dashboard (OPENAPPLY_PORT, default 4646) and the CDP
@@ -18,9 +18,10 @@ PORTS     := $(DASH_PORT) $(CDP_PORT)
 install:
 	npm install
 
-# Free our ports first so the dashboard can always bind.
+# Free our ports first so the dashboard can always bind. OPENAPPLY_BIND=0.0.0.0 listens on every
+# interface, so a phone on the same Wi-Fi or Tailnet reaches it (the CLI prints the LAN address).
 dev: kill
-	npm run cli -- ui $(DASH_PORT)
+	OPENAPPLY_BIND=0.0.0.0 npm run cli -- ui $(DASH_PORT)
 
 # Kill only listeners on our own ports; nothing else is touched.
 kill:

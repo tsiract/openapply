@@ -2330,13 +2330,36 @@ const REGION_OPTS = [
   ["africa", "Africa"], ["oceania", "Oceania (ANZ)"],
 ];
 
+const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window && window.isSecureContext;
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+
+/** Ask this browser for a push subscription with the server's VAPID key. Throws a plain reason the user can act on. */
+async function ensurePushSubscription(publicKey) {
+  if (!pushSupported()) throw new Error("Push needs this page over https (Tailscale) in a browser that supports it.");
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") throw new Error("Notifications are blocked. Allow them for this site in your browser, then try again.");
+  const reg = await navigator.serviceWorker.ready;
+  const existing = await reg.pushManager.getSubscription();
+  if (existing) return existing;
+  return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) });
+}
+
 async function viewSettings() {
   const id = ++S.renderId;
   paint(id, skeleton(3));
-  let s;
-  try { s = await get("/api/settings"); } catch (e) { return paint(id, errorState(e)); }
+  let s, p;
+  try { [s, p] = await Promise.all([get("/api/settings"), get("/api/push")]); } catch (e) { return paint(id, errorState(e)); }
   const mode = s?.applyMode === "direct" ? "direct" : "all";
   const row = ([val, label, on]) => html`<input type="radio" id="am-${val}" name="applyMode" value="${val}" ${on ? "checked" : ""}><label for="am-${val}">${label}</label>`;
+  const prow = ([val, label, on]) => html`<input type="radio" id="pu-${val}" name="pushEnabled" value="${val}" ${on ? "checked" : ""}><label for="pu-${val}">${label}</label>`;
+  const pushOn = p?.enabled === true;
+  const canPush = pushSupported();
   paint(id, html`
     <div class="head"><div><div class="eyebrow">Settings</div><h1 class="title">How OpenApply applies</h1>
       <p class="lede">Direct forms are the employer's own application page (Greenhouse, Lever, Ashby and the generic filler). Easy Apply is a site-hosted wizard, like LinkedIn's.</p></div></div>
@@ -2355,7 +2378,19 @@ async function viewSettings() {
     </section>
     <section class="card panel">
       <h3>Phone notifications</h3>
-      <p class="help">Notifications for challenges that need you live in the separate <b>OpenApply Solver</b> app — open <a href="/solve/">/solve/</a> on your phone and turn them on there. This dashboard no longer sets up push.</p>
+      <p class="help">When a run stops and needs you — a CAPTCHA to clear, a form to review — OpenApply pushes your phone. Saved to <code>ask.json</code>; nothing is sent until a run actually needs you.</p>
+      <span class="lbl" id="lb-push">Push to my phone</span>
+      <div class="tri" role="radiogroup" aria-labelledby="lb-push" data-path="pushEnabled">
+        ${[["on", "On", pushOn], ["off", "Off", !pushOn]].map(prow)}
+      </div>
+      <ul class="help">
+        <li>Needs this page open over <b>https on your Tailnet</b> (for example <code>tailscale serve</code>) and added to your home screen — a browser only allows notifications in a secure context.</li>
+        <li>${p?.subscriptions ? html`<b>${plural(p.subscriptions, "device", "devices")}</b> subscribed.` : "No device is subscribed yet."}${canPush ? "" : " This browser can't subscribe here."}</li>
+      </ul>
+      <div class="chips">
+        <button type="button" class="btn sm" data-action="push-test" ${p?.subscriptions ? "" : "disabled"}>Send a test</button>
+      </div>
+      <p class="hint" id="push-msg" role="status" hidden></p>
     </section>`);
   $('.tri[data-path="applyMode"]', view)?.addEventListener("change", async (e) => {
     const msg = $("#settings-msg");
@@ -2365,6 +2400,30 @@ async function viewSettings() {
     } catch (err) {
       if (msg) { msg.textContent = err.message; msg.hidden = false; }
     }
+  });
+  $('.tri[data-path="pushEnabled"]', view)?.addEventListener("change", async (e) => {
+    const msg = $("#push-msg");
+    const say = (text, err) => { if (msg) { msg.textContent = text; msg.hidden = false; msg.classList.toggle("bad", !!err); } };
+    if (e.target.value === "on") {
+      try {
+        const local = await ensurePushSubscription(p?.publicKey);
+        await api("POST", "/api/push/subscribe", { subscription: local.toJSON(), label: (navigator.platform || "").slice(0, 40) });
+        await api("PUT", "/api/push", { enabled: true });
+        await viewSettings();
+      } catch (err) {
+        // The setting is not on after all: put the radios back.
+        $$('.tri[data-path="pushEnabled"] input', view).forEach((r) => { r.checked = r.value === "off"; });
+        say(err.message, true);
+      }
+      return;
+    }
+    try {
+      await api("PUT", "/api/push", { enabled: false });
+      const reg = await navigator.serviceWorker.getRegistration?.();
+      const local = await reg?.pushManager.getSubscription();
+      if (local) { await api("POST", "/api/push/unsubscribe", { endpoint: local.endpoint }).catch(() => {}); await local.unsubscribe().catch(() => {}); }
+      await viewSettings();
+    } catch (err) { say(err.message, true); }
   });
 }
 
@@ -4134,6 +4193,17 @@ document.addEventListener("click", async (e) => {
       await refreshGlobals(); await VIEWS.captchas();
       break;
     }
+    case "push-test": {
+      const msg = $("#push-msg");
+      a.disabled = true;
+      try {
+        const r = await post("/api/push/test");
+        const text = r?.sent ? "Test sent. Check your phone." : "No device is subscribed yet.";
+        if (msg) { msg.textContent = text; msg.hidden = false; msg.classList.toggle("bad", !r?.sent); }
+      } catch (err) { if (msg) { msg.textContent = err.message; msg.hidden = false; msg.classList.add("bad"); } }
+      a.disabled = false;
+      break;
+    }
   }
   if (e.target.closest("[data-tab]")) { /* handled below */ }
 });
@@ -4503,7 +4573,7 @@ async function probe() {
   } finally { clearTimeout(timer); }
 }
 
-/** Install the dashboard as a PWA. Needs a secure context: https, or localhost on this machine. */
+/** Install as a PWA (and enable push). Needs a secure context: https, or localhost on this machine. */
 function registerSw() {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
   navigator.serviceWorker.register("sw.js").catch(() => { /* no PWA here: the dashboard works as a plain page */ });

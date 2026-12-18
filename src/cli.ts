@@ -227,6 +227,7 @@ async function main() {
       for (let i = 0; i < rest.length; i++) if (rest[i] === "--allow-host" && rest[i + 1]) allowHosts.push(rest[i + 1]);
       const s = await startServer(port, { allowHosts });
       console.log(`OpenApply dashboard: ${s.url}  (Ctrl+C to stop)`);
+      if (s.lan.length) console.log(`  on your network: ${s.lan.join("  ")}`);
       if (allowHosts.length) console.log(`  also reachable at these hosts: ${allowHosts.join(", ")}`);
       // Keeps the index under a day old while the main dashboard runs; previews on other ports leave it alone.
       const { autoSyncWanted, startAutoSync } = await import("./autosync.js");
