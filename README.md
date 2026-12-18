@@ -162,25 +162,25 @@ Environment variables (each overrides the same-named choice):
 
 ## Tailscale TLS
 
-A phone's service worker and Web Push need a secure context (https). Over your own Tailnet, Tailscale provides a certificate for your machine's `.ts.net` name; `tailscale status` shows that name. Both ways run on the machine that runs OpenApply.
+A phone's service worker and Web Push need a secure context (https). Over your own Tailnet, Tailscale issues a certificate for your machine's `.ts.net` name (`tailscale status` shows it) once **HTTPS Certificates** is enabled in the Tailscale admin **DNS** settings. Enable that once; after it you never handle a cert or key.
 
-**The dashboard serves https** (the usual path; what `make dev` does). Fetch a cert once, then start dev with it:
+**Tailscale terminates https** (the default, and what `make dev` does). `make dev` starts the dashboard and runs `tailscale serve` for you, so the phone opens a plain https URL on the tailnet name:
+
+```bash
+make dev                                # dashboard + tailscale serve, no cert or key
+# phone: https://<machine>.tailnet.ts.net/
+```
+
+Tailscale holds and renews the cert, the dashboard stays reachable on the tailnet, and only the tailnet can reach the proxy. Set `TS_SERVE=0` to skip it, or run `make serve` to (re)enable it without restarting the dashboard. If you start the CLI yourself (`openapply ui`), add `--allow-host <machine>.tailnet.ts.net`: the proxy forwards the tailnet name as the `Host` header, which the loopback default would refuse.
+
+**The dashboard serves https itself** (only if you want the dashboard, not Tailscale, to hold TLS). Fetch a cert once, then start dev with it:
 
 ```bash
 make cert TS_NAME=<machine>.tailnet.ts.net
 make dev TS_NAME=<machine>.tailnet.ts.net
 ```
 
-`make dev` hands `OPENAPPLY_TLS_CERT`/`OPENAPPLY_TLS_KEY` to the dashboard and binds every interface, so the phone opens `https://<machine>.tailnet.ts.net:4646` (the CLI prints it). Set those two variables yourself instead of `TS_NAME` if you keep the cert elsewhere. The cert and key land in `.certs/`, which is git-ignored.
-
-**Tailscale terminates https.** Keep the dashboard on loopback and let Tailscale's proxy hold the cert:
-
-```bash
-openapply ui --allow-host <machine>.tailnet.ts.net   # or `make dev`
-make serve                                            # tailscale serve --bg 4646
-```
-
-The phone opens `https://<machine>.tailnet.ts.net/`. Tailscale renews the cert, the dashboard stays on loopback, and only the tailnet can reach the proxy. The `--allow-host` is needed because the proxy forwards the tailnet name as the `Host` header, which the loopback default would otherwise refuse.
+`make dev` then hands `OPENAPPLY_TLS_CERT`/`OPENAPPLY_TLS_KEY` to the dashboard and binds every interface, so the phone opens `https://<machine>.tailnet.ts.net:4646` (the CLI prints it). Set those two variables yourself instead of `TS_NAME` if you keep the cert elsewhere. The cert and key land in `.certs/`, which is git-ignored.
 
 ## Responsible use
 
